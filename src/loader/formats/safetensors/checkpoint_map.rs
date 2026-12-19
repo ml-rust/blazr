@@ -46,7 +46,37 @@ pub(super) fn load_checkpoint_map<R: Runtime<DType = DType>>(
 where
     R::Client: TensorOps<R>,
 {
-    let policy = TensorPolicy::new(config, compute);
+    load_checkpoint_map_inner(loader, config, device, compute, span, false)
+}
+
+/// Same as [`load_checkpoint_map`], optionally retaining Qwen3.5 MTP tensors
+/// under the canonical `mtp.*` prefix via `restructure_with_mtp`.
+pub(super) fn load_checkpoint_map_with_mtp<R: Runtime<DType = DType>>(
+    loader: &mut SafeTensorsLoader,
+    config: &UniversalConfig,
+    device: &R::Device,
+    compute: DType,
+    span: Option<&LayerSpan>,
+    keep_mtp: bool,
+) -> Result<(VarMap<R>, TensorLoadReport)>
+where
+    R::Client: TensorOps<R>,
+{
+    load_checkpoint_map_inner(loader, config, device, compute, span, keep_mtp)
+}
+
+fn load_checkpoint_map_inner<R: Runtime<DType = DType>>(
+    loader: &mut SafeTensorsLoader,
+    config: &UniversalConfig,
+    device: &R::Device,
+    compute: DType,
+    span: Option<&LayerSpan>,
+    keep_mtp: bool,
+) -> Result<(VarMap<R>, TensorLoadReport)>
+where
+    R::Client: TensorOps<R>,
+{
+    let policy = TensorPolicy::new(config, compute).with_keep_mtp(keep_mtp);
     let client = R::default_client(device);
     let mut map = VarMap::<R>::new();
     let mut report = TensorLoadReport {
@@ -340,6 +370,28 @@ mod tests {
             entries().len()
         );
         assert!(map.names().all(|n| !is_dropped(n)));
+        assert!(map.is_hf_restructured());
+    }
+
+    #[test]
+    fn mtp_tensors_are_retained_when_keep_mtp_is_true() {
+        let device = CpuDevice::new();
+        let dir = tempfile::tempdir().unwrap();
+        write_checkpoint(dir.path(), &device);
+        let mut loader = SafeTensorsLoader::open(dir.path()).unwrap();
+        let (map, report) = load_checkpoint_map_with_mtp::<CpuRuntime>(
+            &mut loader,
+            &tiny_config(),
+            &device,
+            DType::F32,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(map.contains(DROPPED[0]), "mtp.fc.weight must be retained");
+        assert!(!map.contains(DROPPED[1]), "vision tensor must be skipped");
+        assert_eq!(report.skipped, vec![DROPPED[1].to_string()]);
+        assert!(report.uploaded.iter().any(|n| n == DROPPED[0]));
         assert!(map.is_hf_restructured());
     }
 }

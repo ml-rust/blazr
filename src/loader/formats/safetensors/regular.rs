@@ -14,7 +14,7 @@ use boostr::{DType, Runtime};
 use crate::config::{BlazrConfig, DtypeRequest};
 
 use super::super::layer_scope::{build_model, span_of};
-use super::checkpoint_map::{load_checkpoint_map, TensorLoadReport};
+use super::checkpoint_map::{load_checkpoint_map, load_checkpoint_map_with_mtp, TensorLoadReport};
 use super::config::{checkpoint_compute_dtype, config_from_detected, load_or_create_config};
 use super::detect_arch::{detect_architecture_from_loader, detect_awq, detect_gptq};
 
@@ -46,7 +46,23 @@ pub fn load_safetensors_with_report<R: Runtime<DType = DType>, P: AsRef<Path>>(
 where
     R::Client: TensorOps<R> + boostr::quant::DequantOps<R> + boostr::quant::QuantMatmulOps<R>,
 {
-    load_scoped(path.as_ref(), device, request, None)
+    load_scoped(path.as_ref(), device, request, None, false)
+}
+
+/// [`load_safetensors_regular`], retaining Qwen3.5 `mtp.*` / `model.mtp.*`
+/// tensors so speculative decoding with `drafter: mtp` can run.
+///
+/// `keep_mtp` applies to standard checkpoints only and is ignored for GPTQ/AWQ.
+pub fn load_safetensors_with_mtp<R: Runtime<DType = DType>, P: AsRef<Path>>(
+    path: P,
+    device: &R::Device,
+    request: Option<&DtypeRequest>,
+) -> Result<(LoadedModel<R>, BlazrConfig)>
+where
+    R::Client: TensorOps<R> + boostr::quant::DequantOps<R> + boostr::quant::QuantMatmulOps<R>,
+{
+    let (model, config, _) = load_scoped(path.as_ref(), device, request, None, true)?;
+    Ok((model, config))
 }
 
 /// Layers `layers` of the SafeTensors checkpoint at `path`, as a pipeline
@@ -71,7 +87,7 @@ pub fn load_safetensors_layers<R: Runtime<DType = DType>, P: AsRef<Path>>(
 where
     R::Client: TensorOps<R> + boostr::quant::DequantOps<R> + boostr::quant::QuantMatmulOps<R>,
 {
-    load_scoped(path.as_ref(), device, request, Some(layers))
+    load_scoped(path.as_ref(), device, request, Some(layers), false)
 }
 
 /// The whole model at `path`, or layers `layers` of it.
@@ -80,6 +96,7 @@ fn load_scoped<R: Runtime<DType = DType>>(
     device: &R::Device,
     request: Option<&DtypeRequest>,
     layers: Option<Range<usize>>,
+    keep_mtp: bool,
 ) -> Result<(LoadedModel<R>, BlazrConfig, Option<TensorLoadReport>)>
 where
     R::Client: TensorOps<R> + boostr::quant::DequantOps<R> + boostr::quant::QuantMatmulOps<R>,
@@ -118,8 +135,14 @@ where
     let config = resolve_config(&loader, config_dir, dtype)?;
     let span = span_of(&config.model, layers)?;
 
-    let (mut var_map, report) =
-        load_checkpoint_map::<R>(&mut loader, &config.model, device, dtype, span.as_ref())?;
+    let (mut var_map, report) = load_checkpoint_map_with_mtp::<R>(
+        &mut loader,
+        &config.model,
+        device,
+        dtype,
+        span.as_ref(),
+        keep_mtp,
+    )?;
 
     // The model takes every tensor it reads out of the map.
     let mut vb = VarBuilder::new(&mut var_map, device);

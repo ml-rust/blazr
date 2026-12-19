@@ -119,7 +119,7 @@ where
             || spec.drafter != DrafterKind::Model
             || self
                 .model()
-                .map_or(true, |model| load_fallback(model).is_err())
+                .map_or(true, |model| load_fallback(model, None).is_err())
         {
             return Ok(self);
         }

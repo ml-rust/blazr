@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 /// The drafter that proposes speculative tokens.
 ///
 /// `prompt_lookup` needs no model. `model` samples from a small draft model.
+/// `mtp` drafts with the target model's built-in multi-token prediction head.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrafterKind {
@@ -16,6 +17,8 @@ pub enum DrafterKind {
     PromptLookup,
     /// Sample drafts from the model `inference.speculative.draft_model` names.
     Model,
+    /// Draft with the target model's built-in MTP head (no external draft model).
+    Mtp,
 }
 
 impl DrafterKind {
@@ -24,6 +27,7 @@ impl DrafterKind {
         match self {
             Self::PromptLookup => "prompt_lookup",
             Self::Model => "model",
+            Self::Mtp => "mtp",
         }
     }
 }
@@ -35,6 +39,8 @@ pub enum DrafterSpec {
     PromptLookup(PromptLookup),
     /// The draft model the executor loaded from `draft_model`.
     Model,
+    /// The target model's built-in MTP head.
+    Mtp,
 }
 
 /// The n-gram search of the `prompt_lookup` drafter.
@@ -136,6 +142,8 @@ mod tests {
         );
         let kind: DrafterKind = serde_saphyr::from_str("model")?;
         assert_eq!((kind, kind.name()), (DrafterKind::Model, "model"));
+        let kind: DrafterKind = serde_saphyr::from_str("mtp")?;
+        assert_eq!((kind, kind.name()), (DrafterKind::Mtp, "mtp"));
         assert!(serde_saphyr::from_str::<DrafterKind>("ngram").is_err());
         Ok(())
     }

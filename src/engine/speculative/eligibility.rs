@@ -84,16 +84,43 @@ impl Fallback {
     }
 }
 
+/// True when `model` is a Qwen3.5 model (bare or multimodal backbone) with
+/// loaded MTP weights.
+pub(in crate::engine) fn has_qwen35_mtp<R>(model: &LoadedModel<R>) -> bool
+where
+    R: Runtime<DType = DType>,
+{
+    match model {
+        LoadedModel::Qwen35(q) => q.mtp().is_some(),
+        LoadedModel::Multimodal(m) => match m.llm() {
+            LoadedModel::Qwen35(inner) => inner.mtp().is_some(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Why no request on `model` can decode speculatively.
 ///
 /// It checks what a load fixes: the architecture and a tensor-parallel
-/// communicator.
-pub(in crate::engine) fn load_fallback<R>(model: &LoadedModel<R>) -> Result<(), Fallback>
+/// communicator. Gated DeltaNet models are allowed only when `drafter` is
+/// [`DrafterSpec::Mtp`] and the model holds loaded MTP weights.
+/// [`DrafterSpec::Mtp`] is refused on any model without loaded MTP weights.
+pub(in crate::engine) fn load_fallback<R>(
+    model: &LoadedModel<R>,
+    drafter: Option<DrafterSpec>,
+) -> Result<(), Fallback>
 where
     R: Runtime<DType = DType>,
     R::Client: ModelClient<R>,
 {
-    if model.needs_ssm_state() || model.needs_gdn_state() || !model.needs_kv_cache() {
+    let is_mtp = matches!(drafter, Some(DrafterSpec::Mtp));
+    let has_mtp = has_qwen35_mtp(model);
+    if model.needs_ssm_state()
+        || (model.needs_gdn_state() && !(is_mtp && has_mtp))
+        || (is_mtp && !has_mtp)
+        || !model.needs_kv_cache()
+    {
         return Err(Fallback::Architecture);
     }
     if model.tp_communicator().is_some() {
@@ -141,9 +168,9 @@ where
         if prompt.is_empty() {
             return Err(Fallback::EmptyPrompt);
         }
-        self.speculative_backend()?;
         let drafter_spec = spec.drafter_spec();
-        let model_drafter = matches!(drafter_spec, Ok(DrafterSpec::Model));
+        self.speculative_backend(drafter_spec.as_ref().ok().copied())?;
+        let model_drafter = matches!(drafter_spec, Ok(DrafterSpec::Model | DrafterSpec::Mtp));
         Self::host_sampling(gen, model_drafter)?;
         let num_draft_tokens = spec.draft_count();
         if !(1..=MAX_NUM_DRAFT_TOKENS).contains(&num_draft_tokens) {
@@ -176,8 +203,8 @@ where
     }
 
     /// The model and the device group fit a speculative target.
-    fn speculative_backend(&self) -> Result<(), Fallback> {
-        load_fallback(self.model().map_err(|_| Fallback::Architecture)?)?;
+    fn speculative_backend(&self, drafter: Option<DrafterSpec>) -> Result<(), Fallback> {
+        load_fallback(self.model().map_err(|_| Fallback::Architecture)?, drafter)?;
         #[cfg(feature = "cuda")]
         if self.tp_state.is_some() {
             return Err(Fallback::TensorParallel);
@@ -465,6 +492,34 @@ mod tests {
         };
         let exec = enabled(seeded_executor(SEED, Some(pool))?, 5);
         assert!(exec.speculative_plan(&greedy(), &PROMPT, 8).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn mtp_drafter_is_rejected_on_non_mtp_model_and_blocks_grammar() -> Result<()> {
+        let exec = enabled(seeded_executor(SEED, None)?, 4);
+        assert_eq!(
+            load_fallback(exec.model()?, Some(DrafterSpec::Mtp)),
+            Err(Fallback::Architecture)
+        );
+        let mut with_mtp = exec;
+        if let Some(spec) = with_mtp.config.inference.speculative.as_mut() {
+            spec.drafter = DrafterKind::Mtp;
+        }
+        assert_eq!(
+            with_mtp.speculative_plan(&greedy(), &PROMPT, 8),
+            Err(Fallback::Architecture)
+        );
+        assert_eq!(
+            Executor::<CpuRuntime>::host_sampling(
+                &GenerationConfig {
+                    constraint: Some(Constraint::JsonObject),
+                    ..greedy()
+                },
+                true,
+            ),
+            Err(Fallback::Grammar)
+        );
         Ok(())
     }
 

@@ -125,7 +125,7 @@ where
 /// # Errors
 ///
 /// An error when the bias tensor cannot be built.
-pub(super) fn bias_tensor<R>(
+pub(in crate::engine::speculative) fn bias_tensor<R>(
     exec: &Executor<R>,
     gen: &GenerationConfig,
 ) -> anyhow::Result<Option<Tensor<R>>>

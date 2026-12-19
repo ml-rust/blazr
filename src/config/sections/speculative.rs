@@ -65,6 +65,7 @@ impl SpeculativeDecodingConfig {
                  Set draft_model to a GGUF file or a SafeTensors directory",
                 self.draft_model.as_deref().unwrap_or_default()
             )),
+            DrafterKind::Mtp => Ok(DrafterSpec::Mtp),
         }
     }
 
@@ -214,6 +215,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_mtp_drafter_parses_without_a_draft_model() -> Result<()> {
+        let spec = section("speculative:\n  enabled: true\n  drafter: mtp\n")?;
+        assert_eq!(spec.drafter, DrafterKind::Mtp);
+        assert_eq!(spec.draft_model(), None);
+        assert_eq!(spec.drafter_spec()?, DrafterSpec::Mtp);
+        spec.check()
     }
 
     #[test]

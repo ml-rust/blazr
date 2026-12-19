@@ -10,8 +10,10 @@ use boostr::{DType, RoPEPackedOps, Runtime};
 use crate::config::{DrafterSpec, GenerationConfig};
 use crate::engine::executor::Executor;
 use crate::engine::executors::sampler::sampler_grammar::GrammarState;
-use crate::engine::speculative::target_glue::{LastLogits, TargetClient};
-use crate::engine::speculative::{ContiguousTarget, Fallback, PagedTarget, SpeculativePlan};
+use crate::engine::speculative::target_glue::{bias_tensor, LastLogits, TargetClient};
+use crate::engine::speculative::{
+    ContiguousTarget, Fallback, MtpDraftSource, PagedTarget, Qwen35MtpTarget, SpeculativePlan,
+};
 use crate::engine::types::{GeneratedToken, PrefillCancel};
 use crate::telemetry::record::record_speculative_fallback;
 
@@ -176,6 +178,40 @@ where
                         .with_cancel(cancel);
                     let drafter = self.model_drafter(gen, prompt.len(), &config, cancel)?;
                     for await item in self.drive_speculative(target, prompt, gen, config, drafter, cancel) {
+                        yield item;
+                    }
+                }
+                DrafterSpec::Mtp => {
+                    let qwen35 = match self.model()? {
+                        boostr::model::LoadedModel::Qwen35(m) => m.as_ref(),
+                        boostr::model::LoadedModel::Multimodal(m) => match m.llm() {
+                            boostr::model::LoadedModel::Qwen35(inner) => inner.as_ref(),
+                            other => {
+                                yield Err(anyhow::anyhow!(
+                                    "speculative mtp drafter requires qwen35 model, got {other:?}"
+                                ));
+                                return;
+                            }
+                        },
+                        other => {
+                            yield Err(anyhow::anyhow!(
+                                "speculative mtp drafter requires qwen35 model, got {other:?}"
+                            ));
+                            return;
+                        }
+                    };
+                    let dtype = self.config.kv_cache_dtype()?;
+                    let bias = bias_tensor(self, gen)?;
+                    let max_seq_len = prompt_len
+                        .saturating_add(config.max_tokens)
+                        .saturating_add(config.num_draft_tokens)
+                        .min(self.config.max_seq_len());
+                    let target =
+                        Qwen35MtpTarget::new(qwen35, self.device().clone(), max_seq_len, dtype)?
+                            .with_bias(bias);
+                    for await item in
+                        self.drive_speculative(target, prompt, gen, config, MtpDraftSource, cancel)
+                    {
                         yield item;
                     }
                 }

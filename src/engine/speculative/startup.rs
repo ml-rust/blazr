@@ -50,7 +50,8 @@ where
              set drafter: model to draft with it"
         );
     }
-    if let Err(fallback) = load_fallback(model) {
+    let drafter_opt = spec.drafter_spec().ok();
+    if let Err(fallback) = load_fallback(model, drafter_opt) {
         tracing::warn!(
             reason = fallback.reason(),
             "speculative decoding is on, but this model decodes without it"

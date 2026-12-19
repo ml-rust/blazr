@@ -253,7 +253,6 @@ pub(super) fn is_cuda_graph_eligible(
         || gen_config.has_penalties()
         || gen_config.constraint.is_some()
         || gen_config.logprobs
-        || !gen_config.stop_sequences.is_empty()
         || !gen_config.logit_bias.is_empty()
     {
         return false;
@@ -376,7 +375,7 @@ mod tests {
         assert!(!is_cuda_graph_eligible(
             true, 1, false, &cfg, false, true, false, false, false, false
         ));
-        // Non-greedy, penalties, logprobs, stop sequences, logit bias.
+        // Non-greedy, penalties, logprobs, logit bias.
         let mut non_greedy = cfg.clone();
         non_greedy.temperature = 0.7;
         assert!(!is_cuda_graph_eligible(
@@ -403,7 +402,7 @@ mod tests {
         ));
         let mut with_stop = cfg.clone();
         with_stop.stop_sequences.push("STOP".to_string());
-        assert!(!is_cuda_graph_eligible(
+        assert!(is_cuda_graph_eligible(
             true, 1, false, &with_stop, true, false, false, false, false, false
         ));
         let mut with_bias = cfg;

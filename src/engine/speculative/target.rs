@@ -9,10 +9,11 @@ use boostr::{DType, Runtime, Tensor};
 
 use super::target_glue::{
     bias_tensor, biased_rows, chunked_logits, greedy_ids, inference_error, no_verify_tokens,
-    verify_rows, LastLogits, TargetClient,
+    verify_rows, GrammarCursor, LastLogits, TargetClient,
 };
 use crate::config::GenerationConfig;
 use crate::engine::executor::Executor;
+use crate::engine::executors::sampler::sampler_grammar::GrammarState;
 use crate::engine::tensor_parallel::KvCacheSpec;
 use crate::engine::types::PrefillCancel;
 
@@ -34,6 +35,8 @@ pub(in crate::engine) struct ContiguousTarget<'a, R: Runtime<DType = DType>> {
     fed: Vec<u32>,
     /// The `[1, M, vocab]` logits of the last extend, before the bias.
     last_logits: Option<Tensor<R>>,
+    /// Optional grammar cursor for constrained speculative decoding.
+    grammar: Option<GrammarCursor<R>>,
     /// Read before each forward chunk.
     cancel: PrefillCancel<'a>,
 }
@@ -66,8 +69,19 @@ where
                     .min(exec.config().max_seq_len()),
             ),
             last_logits: None,
+            grammar: None,
             cancel: PrefillCancel::never(),
         })
+    }
+
+    /// Attach a grammar cursor for constrained decoding starting after `prompt_len`.
+    pub(in crate::engine) fn with_grammar(
+        mut self,
+        grammar: GrammarState<R>,
+        prompt_len: usize,
+    ) -> Self {
+        self.grammar = Some(GrammarCursor::new(grammar, prompt_len));
+        self
     }
 
     /// Stop an extend at its next chunk boundary once `cancel` trips.
@@ -132,6 +146,9 @@ where
     fn truncate(&mut self, len: usize) -> Result<()> {
         self.kv.truncate(len)?;
         self.fed.truncate(len);
+        if let Some(grammar) = self.grammar.as_mut() {
+            grammar.truncate(len);
+        }
         Ok(())
     }
 
@@ -139,7 +156,14 @@ where
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
+        let fed_before = self.fed.len();
         let (logits, biased) = self.forward(tokens).map_err(inference_error)?;
+        let biased = match self.grammar.as_mut() {
+            Some(grammar) => grammar
+                .mask_step(self.exec, biased, fed_before, tokens)
+                .map_err(inference_error)?,
+            None => biased,
+        };
         let ids = greedy_ids(self.exec, &biased).map_err(inference_error)?;
         self.last_logits = Some(logits);
         Ok(ids)
@@ -165,7 +189,14 @@ where
         if tokens.is_empty() {
             return Err(no_verify_tokens());
         }
+        let fed_before = self.fed.len();
         let (logits, biased) = self.forward(tokens).map_err(inference_error)?;
+        let biased = match self.grammar.as_mut() {
+            Some(grammar) => grammar
+                .mask_step(self.exec, biased, fed_before, tokens)
+                .map_err(inference_error)?,
+            None => biased,
+        };
         let verdict = verify_rows(
             self.exec,
             &biased,

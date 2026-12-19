@@ -56,6 +56,9 @@ where
         }
         self.len = len;
         self.fed.truncate(len);
+        if let Some(grammar) = self.grammar.as_mut() {
+            grammar.truncate(len);
+        }
         self.lease.shrink_to(len).map_err(inference_error)
     }
 
@@ -86,7 +89,14 @@ where
         if tokens.is_empty() {
             return Err(no_verify_tokens());
         }
+        let fed_before = self.fed.len();
         let (logits, biased) = self.forward(tokens).map_err(inference_error)?;
+        let biased = match self.grammar.as_mut() {
+            Some(grammar) => grammar
+                .mask_step(self.exec, biased, fed_before, tokens)
+                .map_err(inference_error)?,
+            None => biased,
+        };
         let verdict = verify_rows(
             self.exec,
             &biased,

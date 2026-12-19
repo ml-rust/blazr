@@ -4,14 +4,77 @@ use anyhow::Result;
 use async_stream::stream;
 use futures::Stream;
 
+use boostr::inference::speculative::{Drafter, SpeculativeConfig, SpeculativeModel};
 use boostr::{DType, RoPEPackedOps, Runtime};
 
 use crate::config::{DrafterSpec, GenerationConfig};
 use crate::engine::executor::Executor;
-use crate::engine::speculative::target_glue::TargetClient;
+use crate::engine::executors::sampler::sampler_grammar::GrammarState;
+use crate::engine::speculative::target_glue::{LastLogits, TargetClient};
 use crate::engine::speculative::{ContiguousTarget, Fallback, PagedTarget, SpeculativePlan};
 use crate::engine::types::{GeneratedToken, PrefillCancel};
 use crate::telemetry::record::record_speculative_fallback;
+
+/// Wraps a model-free [`Drafter`] and truncates proposals at the first token
+/// forbidden by the grammar DFA.
+struct GrammarLookup<R: Runtime<DType = DType>, D> {
+    inner: D,
+    grammar: GrammarState<R>,
+    prompt_len: usize,
+    start_state: u32,
+    cached_gen_len: usize,
+    cached_state: u32,
+}
+
+impl<R: Runtime<DType = DType>, D> GrammarLookup<R, D> {
+    fn new(inner: D, grammar: GrammarState<R>, prompt_len: usize) -> Self {
+        let start_state = grammar.snapshot();
+        Self {
+            inner,
+            grammar,
+            prompt_len,
+            start_state,
+            cached_gen_len: 0,
+            cached_state: start_state,
+        }
+    }
+
+    fn state_for(&mut self, context: &[u32]) -> Option<u32> {
+        let generated = context.get(self.prompt_len..).unwrap_or_default();
+        if generated.len() < self.cached_gen_len {
+            self.cached_gen_len = 0;
+            self.cached_state = self.start_state;
+        }
+        let mut state = self.cached_state;
+        for &tok in &generated[self.cached_gen_len..] {
+            state = self.grammar.try_step(state, tok)?;
+        }
+        self.cached_gen_len = generated.len();
+        self.cached_state = state;
+        Some(state)
+    }
+}
+
+impl<R: Runtime<DType = DType>, D: Drafter> Drafter for GrammarLookup<R, D> {
+    fn propose(&mut self, context: &[u32], k: usize) -> Vec<u32> {
+        let Some(mut state) = self.state_for(context) else {
+            return Vec::new();
+        };
+        let raw = self.inner.propose(context, k);
+        let mut out = Vec::with_capacity(raw.len());
+        for tok in raw {
+            let Some(next) = self.grammar.try_step(state, tok) else {
+                break;
+            };
+            out.push(tok);
+            state = next;
+            if self.grammar.is_eos(tok) {
+                break;
+            }
+        }
+        out
+    }
+}
 
 impl<R: Runtime<DType = DType>> Executor<R>
 where
@@ -67,17 +130,37 @@ where
         stream! {
             let SpeculativePlan { config, drafter } = plan;
             let paged = self.config.inference.paged_attention;
+            let grammar = self.grammar_state(gen)?;
+            let prompt_len = prompt.len();
             match drafter {
                 DrafterSpec::PromptLookup(lookup) if paged => {
-                    let target = PagedTarget::new(self, gen, prompt.len())?.with_cancel(cancel);
-                    for await item in self.drive_speculative(target, prompt, gen, config, lookup, cancel) {
+                    let target = PagedTarget::new(self, gen, prompt_len)?.with_cancel(cancel);
+                    for await item in self.drive_prompt_lookup(
+                        target,
+                        lookup,
+                        grammar,
+                        PagedTarget::with_grammar,
+                        prompt,
+                        gen,
+                        config,
+                        cancel,
+                    ) {
                         yield item;
                     }
                 }
                 DrafterSpec::PromptLookup(lookup) => {
-                    let target = ContiguousTarget::new(self, gen, prompt.len(), config.max_tokens)?
+                    let target = ContiguousTarget::new(self, gen, prompt_len, config.max_tokens)?
                         .with_cancel(cancel);
-                    for await item in self.drive_speculative(target, prompt, gen, config, lookup, cancel) {
+                    for await item in self.drive_prompt_lookup(
+                        target,
+                        lookup,
+                        grammar,
+                        move |t, g| t.with_grammar(g, prompt_len),
+                        prompt,
+                        gen,
+                        config,
+                        cancel,
+                    ) {
                         yield item;
                     }
                 }
@@ -99,6 +182,38 @@ where
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drive_prompt_lookup<'a, M, D>(
+        &'a self,
+        target: M,
+        lookup: D,
+        grammar: Option<GrammarState<R>>,
+        attach_grammar: impl FnOnce(M, GrammarState<R>) -> M + 'a,
+        prompt: &'a [u32],
+        gen: &'a GenerationConfig,
+        config: SpeculativeConfig,
+        cancel: PrefillCancel<'a>,
+    ) -> impl Stream<Item = Result<GeneratedToken>> + 'a
+    where
+        M: SpeculativeModel + LastLogits<R> + 'a,
+        D: Drafter + 'a,
+    {
+        stream! {
+            if let Some(grammar) = grammar {
+                let draft_grammar = grammar.clone_cursor();
+                let target = attach_grammar(target, grammar);
+                let drafter = GrammarLookup::new(lookup, draft_grammar, prompt.len());
+                for await item in self.drive_speculative(target, prompt, gen, config, drafter, cancel) {
+                    yield item;
+                }
+            } else {
+                for await item in self.drive_speculative(target, prompt, gen, config, lookup, cancel) {
+                    yield item;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -116,8 +231,10 @@ mod tests {
         alone_tokens, drain, greedy, ids, rig, rig_on, POOL, SEED as RIG_SEED, TINY_CTX,
     };
     use crate::engine::test_support::{
-        full_vocab_executor, seeded_executor, seeded_paged, PagedPool,
+        check_two_field_instance, full_vocab_executor, seeded_executor, seeded_paged,
+        two_field_bias, two_field_schema, PagedPool,
     };
+    use crate::engine::FinishReason;
     use crate::telemetry::names;
     use crate::telemetry::test_recorder::TestRecorder;
 
@@ -174,24 +291,108 @@ mod tests {
             assert_eq!(shape(&got), shape(&want), "{reason}");
             assert_eq!(fallbacks(&recorder, reason), 1.0, "{reason}");
         }
-        let plain = full_vocab_executor(None)?;
-        let spec = speculating(full_vocab_executor(None)?, 5);
-        let json = GenerationConfig {
-            constraint: Some(Constraint::JsonObject),
-            ..greedy(8)
-        };
-        let want = alone_tokens(&plain, &[1, 2, 3], &json).await?;
-        assert_eq!(
-            shape(&alone_tokens(&spec, &[1, 2, 3], &json).await?),
-            shape(&want)
-        );
-        assert_eq!(fallbacks(&recorder, "grammar"), 1.0);
         assert_eq!(
             fallbacks(&recorder, "disabled"),
             0.0,
             "speculation off never counts"
         );
         assert_eq!(recorder.value(names::SPECULATIVE_EMITTED_TOTAL, &[]), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grammar_speculation_matches_plain_on_contiguous_and_paged_targets() -> Result<()> {
+        let recorder = TestRecorder::install();
+        let pool = PagedPool {
+            block_size: 4,
+            blocks: 16,
+        };
+        for paged in [None, Some(pool)] {
+            let plain = std::sync::Arc::new(full_vocab_executor(paged)?);
+            let spec = std::sync::Arc::new(speculating(full_vocab_executor(paged)?, 4));
+            let bias = two_field_bias(&plain)?;
+            let label = if paged.is_some() {
+                "paged"
+            } else {
+                "contiguous"
+            };
+            for (temperature, seed) in [(0.0, None), (0.7, Some(11))] {
+                let schema_cfg = GenerationConfig {
+                    max_tokens: 40,
+                    temperature,
+                    seed,
+                    repeat_penalty: 1.0,
+                    logit_bias: bias.clone(),
+                    constraint: Some(Constraint::JsonSchema(two_field_schema())),
+                    ..GenerationConfig::default()
+                };
+                let want = plain.generate_text(&[1], &schema_cfg).await?;
+                let got = spec.generate_text(&[1], &schema_cfg).await?;
+                check_two_field_instance(&got.text)?;
+                assert_eq!(got.finish_reason, FinishReason::Eos, "{label} schema");
+                if temperature == 0.0 {
+                    assert_eq!(got.text, want.text, "{label} schema greedy parity");
+                }
+            }
+            let json_cfg = GenerationConfig {
+                max_tokens: 40,
+                repeat_penalty: 1.0,
+                logit_bias: bias.clone(),
+                constraint: Some(Constraint::JsonObject),
+                ..GenerationConfig::greedy()
+            };
+            let want = plain.generate_text(&[1], &json_cfg).await?;
+            let got = spec.generate_text(&[1], &json_cfg).await?;
+            let parsed: serde_json::Value = serde_json::from_str(&got.text)?;
+            assert!(parsed.is_object(), "{label} json_object: {:?}", got.text);
+            assert_eq!(got.finish_reason, FinishReason::Eos, "{label} json_object");
+            assert_eq!(got.text, want.text, "{label} json_object greedy parity");
+
+            let gbnf_cfg = GenerationConfig {
+                max_tokens: 16,
+                repeat_penalty: 1.0,
+                constraint: Some(Constraint::Gbnf(r#"root ::= "ok""#.to_string())),
+                ..GenerationConfig::greedy()
+            };
+            let got = spec.generate_text(&[1], &gbnf_cfg).await?;
+            assert_eq!(got.text, "ok", "{label} gbnf");
+            assert_eq!(got.finish_reason, FinishReason::Eos, "{label} gbnf");
+
+            // Multi-token prompt exercises fed_before < base on both targets;
+            // the second call hits the paged prefix cache (skipped > 0).
+            let multi_prompt = &[1, 2, 3, 4, 5, 6];
+            let want_multi = plain.generate_text(multi_prompt, &gbnf_cfg).await?;
+            for run in 0..2 {
+                let got_multi = spec.generate_text(multi_prompt, &gbnf_cfg).await?;
+                assert_eq!(got_multi.text, "ok", "{label} multi gbnf run {run}");
+                assert_eq!(
+                    got_multi.text, want_multi.text,
+                    "{label} multi gbnf parity run {run}"
+                );
+                assert_eq!(
+                    got_multi.finish_reason,
+                    FinishReason::Eos,
+                    "{label} multi gbnf run {run}"
+                );
+            }
+        }
+        // Record metrics on the test thread; generate_text runs on a separate decode thread.
+        let spec_meas = speculating(full_vocab_executor(None)?, 4);
+        let gbnf_meas = GenerationConfig {
+            max_tokens: 16,
+            repeat_penalty: 1.0,
+            constraint: Some(Constraint::Gbnf(r#"root ::= "ok""#.to_string())),
+            ..GenerationConfig::greedy()
+        };
+        let tokens = alone_tokens(&spec_meas, &[1], &gbnf_meas).await?;
+        let text: String = tokens.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(text, "ok");
+        assert_eq!(
+            tokens.last().and_then(|t| t.finish_reason),
+            Some(FinishReason::Eos)
+        );
+        assert!(count(&recorder, names::SPECULATIVE_EMITTED_TOTAL) > 0.0);
+        assert_eq!(fallbacks(&recorder, "grammar"), 0.0);
         Ok(())
     }
 

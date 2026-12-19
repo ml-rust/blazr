@@ -47,6 +47,51 @@ impl<R: Runtime<DType = DType>> GrammarState<R> {
         self.state
     }
 
+    /// Snapshot the current DFA state id for O(1) rollback.
+    pub(in crate::engine) fn snapshot(&self) -> u32 {
+        self.state
+    }
+
+    /// Restore the host and device DFA cursor to a previously snapshotted `state`.
+    pub(in crate::engine) fn restore(&mut self, state: u32) -> Result<()> {
+        self.device
+            .set_current_state(state)
+            .map_err(|e| anyhow!("grammar error: the device DFA refused state {state}: {e}"))?;
+        self.state = state;
+        Ok(())
+    }
+
+    /// Compute the next DFA state after `token` from `state` without mutating `self`.
+    ///
+    /// An EOS id is allowed only in an accepting state and does not walk bytes.
+    /// A non-EOS token with empty bytes or a forbidden transition returns `None`.
+    pub(in crate::engine) fn try_step(&self, state: u32, token: u32) -> Option<u32> {
+        if self.eos.contains(&token) {
+            return self.dfa.is_accepting(state).then_some(state);
+        }
+        let bytes = self.vocab.token_bytes(token)?;
+        if bytes.is_empty() {
+            return None;
+        }
+        self.dfa.walk(state, bytes)
+    }
+
+    /// Clone this grammar cursor, sharing all immutable host and device tables.
+    pub(in crate::engine) fn clone_cursor(&self) -> Self {
+        Self {
+            dfa: Arc::clone(&self.dfa),
+            device: self.device.clone(),
+            vocab: self.vocab.clone(),
+            eos: self.eos.clone(),
+            state: self.state,
+        }
+    }
+
+    /// True when `token` is an EOS token for this grammar.
+    pub(in crate::engine) fn is_eos(&self, token: u32) -> bool {
+        self.eos.contains(&token)
+    }
+
     /// True when the output so far is a complete match of the grammar.
     pub(in crate::engine) fn is_accepting(&self) -> bool {
         self.dfa.is_accepting(self.state)
@@ -232,6 +277,70 @@ mod tests {
         let second = exec.grammar_vocab()?;
         assert!(first.ptr_eq(second));
         assert_eq!(first.len(), exec.vocab_size());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_restore_try_step_and_clone_cursor_preserve_state() -> Result<()> {
+        let exec = full_vocab_executor(None)?;
+        let cfg = GenerationConfig {
+            constraint: Some(Constraint::Gbnf(r#"root ::= "ab""#.to_string())),
+            ..GenerationConfig::greedy()
+        };
+        let grammar = exec
+            .grammar_state(&cfg)?
+            .ok_or_else(|| anyhow!("missing grammar state"))?;
+        let eos = *exec
+            .eos_ids()
+            .first()
+            .ok_or_else(|| anyhow!("missing EOS id"))?;
+        let tok_a = exec
+            .tokenizer()
+            .encode("a")
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("token 'a' missing"))?;
+        let tok_b = exec
+            .tokenizer()
+            .encode("b")
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("token 'b' missing"))?;
+
+        let s0 = grammar.snapshot();
+        assert_eq!(s0, grammar.state());
+        assert_eq!(grammar.device().current_state(), s0);
+        // EOS forbidden in non-accepting start state.
+        assert_eq!(grammar.try_step(s0, eos), None);
+        // 'b' forbidden in start state.
+        assert_eq!(grammar.try_step(s0, tok_b), None);
+        // try_step must not mutate self.
+        let s1 = grammar
+            .try_step(s0, tok_a)
+            .ok_or_else(|| anyhow!("'a' must be allowed from start"))?;
+        assert_eq!(grammar.state(), s0);
+        assert_eq!(grammar.device().current_state(), s0);
+
+        let mut cursor = grammar.clone_cursor();
+        cursor.advance(tok_a)?;
+        assert_eq!(cursor.state(), s1);
+        assert_eq!(grammar.state(), s0);
+        assert_eq!(cursor.try_step(s1, eos), None);
+        let s2 = cursor
+            .try_step(s1, tok_b)
+            .ok_or_else(|| anyhow!("'b' must be allowed after 'a'"))?;
+        cursor.advance(tok_b)?;
+        assert_eq!(cursor.state(), s2);
+        // EOS allowed in accepting state without advancing state.
+        assert_eq!(cursor.try_step(s2, eos), Some(s2));
+        // Rollback restores both host and device state.
+        cursor.restore(s0)?;
+        assert_eq!(cursor.state(), s0);
+        assert_eq!(cursor.device().current_state(), s0);
+        // Out-of-range state fails and leaves state unchanged.
+        assert!(cursor.restore(u32::MAX).is_err());
+        assert_eq!(cursor.state(), s0);
+        assert_eq!(cursor.device().current_state(), s0);
         Ok(())
     }
 }

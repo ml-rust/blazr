@@ -13,8 +13,9 @@ use crate::config::GenerationConfig;
 /// 0, or a value at or past the prefix length, counts the whole prefix.
 /// The plain sampler counts the same window.
 ///
-/// The rule carries no mirostat, DRY, typical-p, dynamic temperature or
-/// grammar. The eligibility check refuses a request that sets one.
+/// The rule carries no mirostat, DRY, typical-p or dynamic temperature.
+/// The eligibility check refuses a request that sets one. Grammar masking
+/// runs in the speculative target for model-free drafters.
 pub(in crate::engine) fn sample_rule(gen: &GenerationConfig) -> Option<SampleRule> {
     if gen.is_greedy() && !gen.has_penalties() {
         return None;
@@ -27,7 +28,8 @@ pub(in crate::engine) fn sample_rule(gen: &GenerationConfig) -> Option<SampleRul
 ///
 /// The penalty window is the last `repeat_last_n` tokens of the prefix, as
 /// the plain sampler counts it. The rule carries no mirostat, DRY,
-/// typical-p, dynamic temperature, logit bias or grammar.
+/// typical-p, dynamic temperature or logit bias. Grammar masking runs outside
+/// this rule.
 pub(crate) fn request_sample_rule(gen: &GenerationConfig) -> SampleRule {
     SampleRule {
         filter: FilterRule {

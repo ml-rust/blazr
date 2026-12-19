@@ -36,7 +36,7 @@ pub(in crate::engine) enum Fallback {
     Architecture,
     /// The model runs tensor-parallel. Follower caches have no rollback.
     TensorParallel,
-    /// The request sets a constraint: JSON mode, a schema, GBNF or constrained tools.
+    /// The request sets a constraint with a model drafter (draft masking is not yet wired).
     Grammar,
     /// Mirostat v2 samples on the host.
     Mirostat,
@@ -142,12 +142,14 @@ where
             return Err(Fallback::EmptyPrompt);
         }
         self.speculative_backend()?;
-        Self::host_sampling(gen)?;
+        let drafter_spec = spec.drafter_spec();
+        let model_drafter = matches!(drafter_spec, Ok(DrafterSpec::Model));
+        Self::host_sampling(gen, model_drafter)?;
         let num_draft_tokens = spec.draft_count();
         if !(1..=MAX_NUM_DRAFT_TOKENS).contains(&num_draft_tokens) {
             return Err(Fallback::DraftCount);
         }
-        let drafter = spec.drafter_spec().map_err(|_| Fallback::Drafter)?;
+        let drafter = drafter_spec.map_err(|_| Fallback::Drafter)?;
         if drafter == DrafterSpec::Model {
             let draft = self.draft.as_deref().ok_or(Fallback::DraftModel)?;
             let needed = prompt
@@ -184,8 +186,8 @@ where
     }
 
     /// `gen` sets no sampler feature that runs outside the boostr rule.
-    fn host_sampling(gen: &GenerationConfig) -> Result<(), Fallback> {
-        if gen.constraint.is_some() {
+    fn host_sampling(gen: &GenerationConfig, model_drafter: bool) -> Result<(), Fallback> {
+        if gen.constraint.is_some() && model_drafter {
             return Err(Fallback::Grammar);
         }
         if Self::mirostat_state(gen).is_some() {
@@ -297,13 +299,6 @@ mod tests {
         let cases = [
             (
                 GenerationConfig {
-                    constraint: Some(Constraint::JsonObject),
-                    ..greedy()
-                },
-                Fallback::Grammar,
-            ),
-            (
-                GenerationConfig {
                     mirostat_mode: 2,
                     ..greedy()
                 },
@@ -347,8 +342,12 @@ mod tests {
                 "{gen:?}"
             );
         }
-        // Features the plain sampler ignores keep a request eligible.
+        // Grammar with prompt lookup and ignored plain features stay eligible.
         for gen in [
+            GenerationConfig {
+                constraint: Some(Constraint::JsonObject),
+                ..greedy()
+            },
             GenerationConfig {
                 mirostat_mode: 1,
                 ..greedy()
@@ -360,6 +359,23 @@ mod tests {
         ] {
             assert!(exec.speculative_plan(&gen, &PROMPT, 8).is_ok(), "{gen:?}");
         }
+        // Grammar with a model drafter still falls back until draft masking is wired.
+        let mut with_model = enabled(seeded_executor_pair(SEED, SEED, 16, None)?, 4);
+        if let Some(spec) = with_model.config.inference.speculative.as_mut() {
+            spec.drafter = DrafterKind::Model;
+            spec.draft_model = Some("draft".into());
+        }
+        assert_eq!(
+            with_model.speculative_plan(
+                &GenerationConfig {
+                    constraint: Some(Constraint::JsonObject),
+                    ..greedy()
+                },
+                &PROMPT,
+                8,
+            ),
+            Err(Fallback::Grammar)
+        );
         Ok(())
     }
 

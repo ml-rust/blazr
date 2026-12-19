@@ -10,9 +10,10 @@ use crate::config::GenerationConfig;
 use crate::engine::executor::Executor;
 use crate::engine::executors::executor_cache::prefix_cache_allocate;
 use crate::engine::executors::paged_pool::PoolLease;
+use crate::engine::executors::sampler::sampler_grammar::GrammarState;
 use crate::engine::requests::kv_recompute::{block_ids, block_slots};
 use crate::engine::speculative::target_glue::{
-    bias_tensor, biased_rows, chunked_logits, greedy_ids, TargetClient,
+    bias_tensor, biased_rows, chunked_logits, greedy_ids, GrammarCursor, TargetClient,
 };
 use crate::engine::types::PrefillCancel;
 
@@ -44,6 +45,8 @@ pub(in crate::engine) struct PagedTarget<'a, R: Runtime<DType = DType>> {
     bias: Option<Tensor<R>>,
     /// The `[1, M, vocab]` logits of the last extend, before the bias.
     pub(super) last_logits: Option<Tensor<R>>,
+    /// Optional grammar cursor for constrained speculative decoding.
+    pub(super) grammar: Option<GrammarCursor<R>>,
     /// Read before each forward chunk.
     cancel: PrefillCancel<'a>,
 }
@@ -75,8 +78,16 @@ where
             fed: Vec::new(),
             bias: bias_tensor(exec, gen)?,
             last_logits: None,
+            grammar: None,
             cancel: PrefillCancel::never(),
         })
+    }
+
+    /// Attach a grammar cursor for constrained decoding starting after `prompt_len`.
+    pub(in crate::engine) fn with_grammar(mut self, grammar: GrammarState<R>) -> Self {
+        let prompt_len = self.prompt_len;
+        self.grammar = Some(GrammarCursor::new(grammar, prompt_len));
+        self
     }
 
     /// Stop an extend at its next chunk boundary once `cancel` trips.
@@ -182,12 +193,25 @@ where
     /// logits for them. Their ids are the next prompt tokens. The caller of
     /// a prompt extend reads none of them.
     pub(super) fn greedy(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<u32>> {
+        let fed_before = self.fed.len();
         let skipped = if self.is_first_extend() {
             self.lease_prompt(tokens)?
         } else {
             0
         };
         let (logits, biased) = self.forward(tokens.get(skipped..).unwrap_or_default())?;
+        let biased = match self.grammar.as_mut() {
+            Some(grammar) if skipped == 0 => {
+                grammar.mask_step(self.exec, biased, fed_before, tokens)?
+            }
+            Some(grammar) => grammar.mask_step(
+                self.exec,
+                biased,
+                fed_before + skipped,
+                tokens.get(skipped..).unwrap_or_default(),
+            )?,
+            None => biased,
+        };
         let ran = greedy_ids(self.exec, &biased)?;
         self.last_logits = Some(logits);
         let mut ids: Vec<u32> = tokens.iter().skip(1).take(skipped).copied().collect();

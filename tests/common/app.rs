@@ -26,8 +26,8 @@ pub async fn asr_app_state(asr: Option<(&str, &Path)>) -> Arc<AppState> {
     let state = AppState::new(scheduler, metrics_handle);
 
     if let Some((model_name, dir)) = asr {
-        let bundle = blazr::loader::load_whisper_from_dir::<ServerRuntime, _>(dir, &device)
-            .unwrap_or_else(|e| panic!("loading whisper checkpoint {}: {e}", dir.display()));
+        let bundle = blazr::loader::load_asr_from_dir::<ServerRuntime, _>(dir, &device)
+            .unwrap_or_else(|e| panic!("loading ASR checkpoint {}: {e}", dir.display()));
         state
             .register_asr_model(model_name.to_string(), Arc::new(bundle), dir.to_path_buf())
             .await;

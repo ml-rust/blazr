@@ -150,7 +150,7 @@ pub async fn start_with_batch(
     )>,
     #[cfg(feature = "audio")] asr_models: Vec<(
         String,
-        Arc<crate::server::handlers::AsrBundle>,
+        Arc<crate::server::handlers::ServerAsrBundle>,
         std::path::PathBuf,
     )>,
     #[cfg(feature = "audio")] tts_models: Vec<(

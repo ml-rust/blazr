@@ -19,9 +19,9 @@ pub use route::{Route, ServeReplica, Serving, StartReplica};
 pub use slots::{create_slot, delete_slot, list_slots};
 #[cfg(test)]
 pub(crate) use state::test_state;
-pub use state::{AppState, ServerDevice, ServerRuntime, VisionEmbedder};
+pub use state::{AppState, Reranker, ServerDevice, ServerRuntime, VisionEmbedder};
 #[cfg(feature = "audio")]
-pub use state::{AsrBundle, TtsBundle};
+pub use state::{ServerAsrBundle, TtsBundle};
 pub use template::apply_template;
 pub use tokenize::{detokenize, tokenize};
 pub use variant::{

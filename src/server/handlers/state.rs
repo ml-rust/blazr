@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 
 use crate::config::resolve::resolve_reasoning_format;
 use crate::config::{FileConfig, LiveConfig, ReasoningFormat};
+use crate::engine::load::gate::LoadGates;
 use crate::engine::{Executor, GrammarCache, Scheduler, SlotManager};
 
 use super::budget::{BudgetPermit, TokenBudget};
@@ -20,9 +21,12 @@ pub use crate::runtime::{ServerDevice, ServerRuntime};
 /// Standalone vision embedder (SigLIP/CLIP) keyed by model name.
 pub type VisionEmbedder = boostr::model::vision::ImageEmbedder<ServerRuntime>;
 
-/// Standalone Whisper ASR bundle keyed by model name.
+/// Standalone cross-encoder reranker keyed by model name.
+pub type Reranker = boostr::model::RerankerPipeline<ServerRuntime>;
+
+/// Standalone ASR bundle (Whisper or Moonshine v2) keyed by model name.
 #[cfg(feature = "audio")]
-pub type AsrBundle = voxr::WhisperBundle<ServerRuntime>;
+pub type ServerAsrBundle = crate::loader::AsrBundle<ServerRuntime>;
 
 /// Standalone TTS bundle keyed by model name.
 #[cfg(feature = "audio")]
@@ -53,10 +57,16 @@ pub struct AppState {
     /// name. Recorded at registration time so `/v1/models`, `/api/tags` and
     /// `/api/ps` can report it without the loader itself keeping a path.
     pub(super) vision_paths: Arc<RwLock<HashMap<String, PathBuf>>>,
-    /// Standalone Whisper ASR bundles keyed by model name, used by
+    /// Cross-encoder rerankers loaded on demand from GGUF, keyed by model name.
+    /// `Some(r)` holds a loaded reranker; `None` caches that the GGUF has no
+    /// classifier head so later requests skip probing disk.
+    pub rerankers: Arc<RwLock<HashMap<String, Option<Arc<Reranker>>>>>,
+    /// Per-model single-flight gates for on-demand reranker loads.
+    pub(crate) reranker_loads: LoadGates,
+    /// Standalone ASR bundles keyed by model name, used by
     /// `/v1/audio/transcriptions`. Populated at server startup from `--asr-model`.
     #[cfg(feature = "audio")]
-    pub asr_models: Arc<RwLock<HashMap<String, Arc<AsrBundle>>>>,
+    pub asr_models: Arc<RwLock<HashMap<String, Arc<ServerAsrBundle>>>>,
     /// Source directory each ASR bundle was loaded from, keyed by model name.
     #[cfg(feature = "audio")]
     pub(super) asr_paths: Arc<RwLock<HashMap<String, PathBuf>>>,
@@ -89,6 +99,8 @@ impl AppState {
             serving: Serving::OnDemand,
             vision_embedders: Arc::new(RwLock::new(HashMap::new())),
             vision_paths: Arc::new(RwLock::new(HashMap::new())),
+            rerankers: Arc::new(RwLock::new(HashMap::new())),
+            reranker_loads: LoadGates::default(),
             #[cfg(feature = "audio")]
             asr_models: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(feature = "audio")]
@@ -150,13 +162,33 @@ impl AppState {
         self.vision_embedders.read().await.get(model_name).cloned()
     }
 
-    /// Register a Whisper ASR bundle under `model_name`, recording the
+    /// Cache a cross-encoder reranker under `model_name`.
+    pub async fn register_reranker(&self, model_name: String, reranker: Arc<Reranker>) {
+        self.rerankers
+            .write()
+            .await
+            .insert(model_name, Some(reranker));
+    }
+
+    /// Record that `model_name` resolved to a GGUF without a classifier head.
+    pub async fn register_reranker_absent(&self, model_name: String) {
+        self.rerankers.write().await.insert(model_name, None);
+    }
+
+    /// Look up a cached cross-encoder reranker entry by model name.
+    /// Returns `None` if unprobed, `Some(None)` if probed with no classifier
+    /// head, or `Some(Some(r))` if loaded.
+    pub async fn reranker(&self, model_name: &str) -> Option<Option<Arc<Reranker>>> {
+        self.rerankers.read().await.get(model_name).cloned()
+    }
+
+    /// Register an ASR bundle under `model_name`, recording the
     /// directory it was loaded from for the model-listing endpoints.
     #[cfg(feature = "audio")]
     pub async fn register_asr_model(
         &self,
         model_name: String,
-        bundle: Arc<AsrBundle>,
+        bundle: Arc<ServerAsrBundle>,
         path: PathBuf,
     ) {
         self.asr_models
@@ -166,9 +198,9 @@ impl AppState {
         self.asr_paths.write().await.insert(model_name, path);
     }
 
-    /// Look up a Whisper ASR bundle by model name.
+    /// Look up an ASR bundle by model name.
     #[cfg(feature = "audio")]
-    pub async fn asr_model(&self, model_name: &str) -> Option<Arc<AsrBundle>> {
+    pub async fn asr_model(&self, model_name: &str) -> Option<Arc<ServerAsrBundle>> {
         self.asr_models.read().await.get(model_name).cloned()
     }
 

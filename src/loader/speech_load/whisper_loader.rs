@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 
-use boostr::{DType, Runtime, TypeConversionOps};
+use boostr::{DType, DequantOps, Runtime, ShapeOps, TypeConversionOps};
 use voxr::WhisperBundle;
 
 /// Load a Whisper bundle from an HF-style directory (config.json +
@@ -17,7 +17,7 @@ use voxr::WhisperBundle;
 pub fn load_whisper_from_dir<R, P>(dir: P, device: &R::Device) -> Result<WhisperBundle<R>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TypeConversionOps<R>,
+    R::Client: TypeConversionOps<R> + ShapeOps<R> + DequantOps<R>,
     P: AsRef<Path>,
 {
     let dir = dir.as_ref();

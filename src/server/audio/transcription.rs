@@ -17,6 +17,7 @@ use axum::{
 };
 
 use crate::engine::WorkHold;
+use crate::loader::AsrBundle;
 use crate::server::audio_decode::decode_to_whisper_input;
 use crate::server::audio_transcribe::{
     transcribe_long, word_separator, LongTranscript, WhisperReader, WhisperRequest,
@@ -24,7 +25,7 @@ use crate::server::audio_transcribe::{
 };
 use crate::server::body_limit::BodyLimit;
 use crate::server::gen_types::error_response;
-use crate::server::handlers::AppState;
+use crate::server::handlers::{AppState, ServerRuntime};
 
 use super::transcription_form::{read_form, TranscriptionForm};
 use super::types::{
@@ -128,7 +129,7 @@ async fn run_audio_pipeline(
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, &msg, "invalid_request_error"),
     };
 
-    // Look up the loaded Whisper bundle.
+    // Look up the loaded ASR bundle (Whisper or Moonshine v2).
     let bundle = match state.asr_model(&model_name).await {
         Some(b) => b,
         None => {
@@ -136,7 +137,7 @@ async fn run_audio_pipeline(
                 StatusCode::NOT_FOUND,
                 &format!(
                     "ASR model '{}' is not loaded. Start the server with \
-                     `--asr-model {}=PATH` to register a Whisper checkpoint.",
+                     `--asr-model {}=PATH` to register a Whisper or Moonshine checkpoint.",
                     model_name, model_name
                 ),
                 "invalid_request_error",
@@ -144,16 +145,42 @@ async fn run_audio_pipeline(
         }
     };
 
-    if granularities.want_words && bundle.generation.alignment_heads.is_none() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "ASR model '{}' ships no `alignment_heads` in its generation_config.json; word \
-                 timestamps are unavailable for this checkpoint",
-                model_name
-            ),
-            "invalid_request_error",
-        );
+    match bundle.as_ref() {
+        AsrBundle::Whisper(whisper) => {
+            if granularities.want_words && whisper.generation.alignment_heads.is_none() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "ASR model '{}' ships no `alignment_heads` in its generation_config.json; \
+                         word timestamps are unavailable for this checkpoint",
+                        model_name
+                    ),
+                    "invalid_request_error",
+                );
+            }
+        }
+        AsrBundle::Moonshine(_) => {
+            if force_translate || translate {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "ASR model '{}' is a Moonshine checkpoint and does not support translation",
+                        model_name
+                    ),
+                    "invalid_request_error",
+                );
+            }
+            if granularities.want_words {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "ASR model '{}' is a Moonshine checkpoint; word timestamps are unavailable",
+                        model_name
+                    ),
+                    "invalid_request_error",
+                );
+            }
+        }
     }
 
     // Decode audio off the executor thread — the boostr decode/resample path is CPU-bound.
@@ -180,23 +207,94 @@ async fn run_audio_pipeline(
         }
     };
 
-    // Read the audio through the long-form path off the reactor: the model
-    // runs on a blocking worker thread.
     let sample_count = samples.len();
-    let language_for_pipeline = language.clone();
+    let total_duration = sample_count as f64 / WHISPER_SAMPLE_RATE as f64;
     let device = state.scheduler.device().clone();
     // The blocking thread holds the request's slot until the model ends.
     let hold = WorkHold::current();
+
+    if let AsrBundle::Moonshine(_) = bundle.as_ref() {
+        let text = match tokio::task::spawn_blocking(move || {
+            let _hold = hold;
+            let AsrBundle::Moonshine(moonshine) = bundle.as_ref() else {
+                anyhow::bail!("expected Moonshine ASR bundle");
+            };
+            let max_pos = moonshine.config().max_position_embeddings;
+            let scaled = (total_duration * 6.0).ceil() as usize;
+            let max_tokens = scaled.clamp(32.min(max_pos), max_pos);
+            let client = <ServerRuntime as boostr::Runtime>::default_client(&device);
+            moonshine
+                .transcribe(&client, &samples, max_tokens)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        })
+        .await
+        {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Transcription failed: {e}"),
+                    "server_error",
+                );
+            }
+            Err(e) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Transcription task join error: {e}"),
+                    "server_error",
+                );
+            }
+        };
+
+        let decoded_language = language.unwrap_or_else(|| "en".to_string());
+        let segments = if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![TranscriptionSegment {
+                id: 0,
+                start: 0.0,
+                end: total_duration,
+                text: text.clone(),
+            }]
+        };
+
+        return match fmt.as_str() {
+            "text" => (StatusCode::OK, text).into_response(),
+            "srt" => (StatusCode::OK, render_srt(&segments)).into_response(),
+            "vtt" => (StatusCode::OK, render_vtt(&segments)).into_response(),
+            "verbose_json" => {
+                let resp = VerboseTranscriptionResponse {
+                    text,
+                    language: decoded_language,
+                    duration: total_duration,
+                    segments: granularities.want_segments.then_some(segments),
+                    words: None,
+                };
+                (StatusCode::OK, Json(resp)).into_response()
+            }
+            _ => {
+                let resp = TranscriptionResponse { text };
+                (StatusCode::OK, Json(resp)).into_response()
+            }
+        };
+    }
+
+    // Read the audio through the Whisper long-form path off the reactor: the model
+    // runs on a blocking worker thread.
+    let language_for_pipeline = language.clone();
     let read: anyhow::Result<(LongTranscript, Option<&'static str>)> =
         match tokio::task::spawn_blocking(move || {
             let _hold = hold;
+            let AsrBundle::Whisper(whisper) = bundle.as_ref() else {
+                anyhow::bail!("expected Whisper ASR bundle");
+            };
             let language = language_for_pipeline.as_deref();
             let request = WhisperRequest {
                 language,
                 translate,
-                max_new_tokens: bundle.config.max_target_positions,
+                max_new_tokens: whisper.config.max_target_positions,
             };
-            let mut reader = WhisperReader::new(bundle.as_ref(), &device, request);
+            let mut reader = WhisperReader::new(whisper, &device, request);
             let long = transcribe_long(&samples, &mut reader, language)?;
             Ok((long, reader.language()))
         })
@@ -235,7 +333,6 @@ async fn run_audio_pipeline(
         word_separator(Some(&decoded_language))
     };
     let full_text = long.text(separator);
-    let total_duration = sample_count as f64 / WHISPER_SAMPLE_RATE as f64;
     let segments: Vec<TranscriptionSegment> = long
         .segments
         .iter()

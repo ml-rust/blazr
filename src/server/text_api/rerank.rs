@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::embeddings::hidden_states;
 use crate::engine::pooling::pool_mean;
 use crate::server::generation::{error_response, policy_error_response};
-use crate::server::handlers::{lookup_error_response, AppState};
+use crate::server::handlers::{lookup_error_response, AppState, Reranker, ServerRuntime};
 
 /// Rerank request (Cohere/Jina compatible)
 #[derive(Deserialize)]
@@ -87,11 +87,6 @@ pub async fn rerank(
     State(state): State<Arc<AppState>>,
     Json(request): Json<RerankRequest>,
 ) -> Response {
-    let executor = match state.scheduler.get_executor(&request.model).await {
-        Ok(e) => e,
-        Err(e) => return lookup_error_response(&e),
-    };
-
     if request.documents.is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -99,6 +94,18 @@ pub async fn rerank(
             "invalid_request_error",
         );
     }
+
+    if let Some(pipeline) = resolve_reranker(&state, &request.model).await {
+        return match pipeline {
+            Ok(pipeline) => score_cross_encoder(&state, pipeline, request).await,
+            Err(resp) => resp,
+        };
+    }
+
+    let executor = match state.scheduler.get_executor(&request.model).await {
+        Ok(e) => e,
+        Err(e) => return lookup_error_response(&e),
+    };
 
     // Get query embedding. Query and documents are raw caller text with no
     // template around them, so nothing in them may become a control token.
@@ -183,6 +190,142 @@ pub async fn rerank(
         results,
         model: request.model,
         usage: RerankUsage { total_tokens },
+    };
+
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+/// Return a cached or freshly loaded cross-encoder reranker if `model_name`
+/// resolves to a GGUF file containing a classifier head.
+///
+/// Returns `None` when the model should fall back to bi-encoder cosine rerank.
+async fn resolve_reranker(
+    state: &Arc<AppState>,
+    model_name: &str,
+) -> Option<Result<Arc<Reranker>, Response>> {
+    match state.reranker(model_name).await {
+        Some(Some(cached)) => return Some(Ok(cached)),
+        Some(None) => return None,
+        None => {}
+    }
+
+    let _gate = state.reranker_loads.acquire(model_name).await;
+
+    // Re-check after acquiring the per-model gate so concurrent cold requests
+    // share the first probe/load result.
+    match state.reranker(model_name).await {
+        Some(Some(cached)) => return Some(Ok(cached)),
+        Some(None) => return None,
+        None => {}
+    }
+
+    let resolved = state
+        .scheduler
+        .operator_names
+        .resolve(state.scheduler.model_dir(), model_name)?;
+    let is_gguf = resolved.is_file()
+        && resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !is_gguf {
+        return None;
+    }
+
+    let device = state.scheduler.device().clone();
+    let load_result = tokio::task::spawn_blocking(move || {
+        crate::loader::load_reranker_from_gguf::<ServerRuntime, _>(&resolved, device)
+    })
+    .await;
+
+    match load_result {
+        Ok(Ok(Some(pipeline))) => {
+            let pipeline = Arc::new(pipeline);
+            state
+                .register_reranker(model_name.to_string(), Arc::clone(&pipeline))
+                .await;
+            Some(Ok(pipeline))
+        }
+        Ok(Ok(None)) => {
+            state.register_reranker_absent(model_name.to_string()).await;
+            None
+        }
+        Ok(Err(e)) => Some(Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Failed to load reranker model '{}': {}", model_name, e),
+            "server_error",
+        ))),
+        Err(e) => Some(Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Reranker load task join error: {}", e),
+            "server_error",
+        ))),
+    }
+}
+
+/// Score `request.documents` against `request.query` using a cross-encoder reranker.
+async fn score_cross_encoder(
+    state: &Arc<AppState>,
+    pipeline: Arc<Reranker>,
+    request: RerankRequest,
+) -> Response {
+    let device = state.scheduler.device().clone();
+    let query = request.query;
+    let docs: Vec<String> = request
+        .documents
+        .iter()
+        .map(|d| d.text().to_string())
+        .collect();
+    let docs_for_run = docs.clone();
+
+    // The blocking thread holds the request's slot until the model ends.
+    let hold = crate::engine::WorkHold::current();
+    let scored = tokio::task::spawn_blocking(move || {
+        let _hold = hold;
+        let client = <ServerRuntime as boostr::Runtime>::default_client(&device);
+        let doc_refs: Vec<&str> = docs_for_run.iter().map(String::as_str).collect();
+        pipeline.rerank(&client, &query, &doc_refs)
+    })
+    .await;
+
+    let ranked = match scored {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Reranking failed: {}", e),
+                "server_error",
+            );
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Reranking task join error: {}", e),
+                "server_error",
+            );
+        }
+    };
+
+    let top_n = request.top_n.unwrap_or(ranked.len()).min(ranked.len());
+    let results: Vec<RerankResult> = ranked[..top_n]
+        .iter()
+        .map(|item| RerankResult {
+            index: item.index,
+            relevance_score: item.score,
+            document: if request.return_documents {
+                docs.get(item.index)
+                    .map(|text| RerankResultDocument { text: text.clone() })
+            } else {
+                None
+            },
+        })
+        .collect();
+
+    let response = RerankResponse {
+        object: "list",
+        results,
+        model: request.model,
+        usage: RerankUsage { total_tokens: 0 },
     };
 
     (StatusCode::OK, Json(response)).into_response()

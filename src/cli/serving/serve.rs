@@ -267,9 +267,12 @@ pub async fn serve(
     // neither the flags nor the loaders are compiled at all.
     #[cfg(feature = "audio")]
     let (loaded_asr, loaded_tts) = {
-        // Load any standalone Whisper ASR bundles before serving.
-        let mut loaded_asr: Vec<(String, Arc<crate::server::handlers::AsrBundle>, PathBuf)> =
-            Vec::with_capacity(asr_models.len());
+        // Load any standalone ASR bundles (Whisper or Moonshine v2) before serving.
+        let mut loaded_asr: Vec<(
+            String,
+            Arc<crate::server::handlers::ServerAsrBundle>,
+            PathBuf,
+        )> = Vec::with_capacity(asr_models.len());
         for arg in &asr_models {
             let (name, path) = crate::loader::parse_asr_model_arg(arg)?;
             let spinner = crate::cli::util::spinner(format!(
@@ -277,16 +280,25 @@ pub async fn serve(
                 name,
                 path.display()
             ));
-            let bundle = crate::loader::load_whisper_from_dir::<ServerRuntime, _>(&path, &device)?;
+            let bundle = crate::loader::load_asr_from_dir::<ServerRuntime, _>(&path, &device)?;
             spinner.finish_and_clear();
-            eprintln!(
-                "  {} ASR model {} (variant={:?}, vocab={}, mel_bins={})",
-                "Loaded".green(),
-                name.bold(),
-                bundle.variant,
-                bundle.config.vocab_size,
-                bundle.num_mel_bins,
-            );
+            match &bundle {
+                crate::loader::AsrBundle::Whisper(w) => eprintln!(
+                    "  {} ASR model {} (whisper variant={:?}, vocab={}, mel_bins={})",
+                    "Loaded".green(),
+                    name.bold(),
+                    w.variant,
+                    w.config.vocab_size,
+                    w.num_mel_bins,
+                ),
+                crate::loader::AsrBundle::Moonshine(m) => eprintln!(
+                    "  {} ASR model {} (moonshine vocab={}, dtype={:?})",
+                    "Loaded".green(),
+                    name.bold(),
+                    m.config().vocab_size,
+                    m.dtype(),
+                ),
+            }
             loaded_asr.push((name, Arc::new(bundle), path));
         }
 

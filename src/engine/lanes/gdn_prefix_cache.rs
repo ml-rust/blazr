@@ -276,7 +276,7 @@ where
 pub fn clone_gdn_state<R, C>(
     client: &C,
     src: &LayeredGdnState<R>,
-    gdn_config: &GdnConfig,
+    _gdn_config: &GdnConfig,
 ) -> Result<LayeredGdnState<R>>
 where
     R: Runtime<DType = DType>,
@@ -286,15 +286,6 @@ where
     if num_layers == 0 {
         return Err(anyhow!("cannot snapshot an empty GDN state (0 layers)"));
     }
-    let layer0 = src
-        .layer(0)
-        .ok_or_else(|| anyhow!("source GDN state missing layer 0"))?;
-    let dtype = layer0.ssm().dtype();
-    let device = layer0.ssm().device().clone();
-
-    let mut dst = LayeredGdnState::<R>::zeros(num_layers, gdn_config, 1, dtype, &device)
-        .map_err(|e| anyhow!("allocating GDN snapshot state failed: {e}"))?;
-
     for idx in 0..num_layers {
         let from = src
             .layer(idx)
@@ -305,13 +296,9 @@ where
                 from.batch()
             ));
         }
-        let to = dst
-            .layer_mut(idx)
-            .ok_or_else(|| anyhow!("destination GDN snapshot missing layer {idx}"))?;
-        to.update(client, from.conv(), from.ssm())
-            .map_err(|e| anyhow!("copying GDN snapshot layer {idx} failed: {e}"))?;
     }
-    Ok(dst)
+    src.clone_state(client)
+        .map_err(|e| anyhow!("cloning GDN snapshot state failed: {e}"))
 }
 
 /// Clone the first `prefix_len` tokens of a batch-1 [`LayeredKvCache`] into a

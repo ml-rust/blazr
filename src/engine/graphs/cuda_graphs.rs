@@ -23,53 +23,75 @@ use crate::engine::executor::Executor;
 use crate::engine::types::{FinishReason, GeneratedToken};
 
 impl Executor<CudaRuntime> {
-    /// Run greedy decode using compute graph capture+replay (CUDA backend).
+    /// Non-blocking variant of [`Self::generate_with_graphs`].
     ///
-    /// The first request at a given capacity captures the single-token decode
-    /// step into `llama_graph_session`. Later requests reset the session's
-    /// KV cache in place, prefill their prompt eagerly, and replay the same
-    /// graph. Replay cost is one graph launch per token instead of
-    /// per-kernel dispatch. The session lock is held for the whole stream.
-    ///
-    /// A `qwen35` model takes the arm in `cuda_graphs_qwen35.rs`, which
-    /// captures `forward_qwen35_graph_mode` with an arena.
-    ///
-    /// # Preconditions
-    /// - Model must be Llama or `qwen35` (Mamba2/Hybrid graph mode not yet implemented)
-    /// - `gen_config.is_greedy()` must be true and `gen_config.has_penalties()` false: the replay reads only the argmax token
-    /// - `config.inference.paged_attention` must be false (use `generate_with_graphs_paged` for paged mode)
-    pub fn generate_with_graphs<'a>(
+    /// Returns `None` immediately when the model is unsupported, the prompt is
+    /// empty, or the graph session mutex is held by another request.
+    pub(in crate::engine) fn try_generate_with_graphs<'a>(
         &'a self,
+        prompt_tokens: &'a [u32],
+        gen_config: &'a crate::config::GenerationConfig,
+    ) -> Option<futures::stream::LocalBoxStream<'a, Result<GeneratedToken>>> {
+        use futures::StreamExt;
+
+        if prompt_tokens.is_empty() {
+            return None;
+        }
+        let model = self.model().ok()?;
+        if model.needs_gdn_state() {
+            if !model.supports_gdn_graph_mode() {
+                return None;
+            }
+            return self
+                .try_generate_with_graphs_qwen35(prompt_tokens, &[], gen_config)
+                .map(StreamExt::boxed_local);
+        }
+        if model.supports_hybrid_rows() || model.needs_ssm_state() {
+            return None;
+        }
+        let guard = self.llama_graph_session.try_lock().ok()?;
+        Some(
+            self.llama_graph_stream(guard, prompt_tokens, gen_config)
+                .boxed_local(),
+        )
+    }
+
+    /// Non-blocking variant of [`Self::generate_with_graphs_images`].
+    ///
+    /// Returns `None` immediately when the model is unsupported, the prompt is
+    /// empty, or the graph session mutex is held by another request.
+    pub(in crate::engine) fn try_generate_with_graphs_images<'a>(
+        &'a self,
+        prompt_tokens: &'a [u32],
+        images: &'a [Vec<u8>],
+        gen_config: &'a crate::config::GenerationConfig,
+    ) -> Option<futures::stream::LocalBoxStream<'a, Result<GeneratedToken>>> {
+        use futures::StreamExt;
+
+        if images.is_empty() {
+            return self.try_generate_with_graphs(prompt_tokens, gen_config);
+        }
+        if prompt_tokens.is_empty() {
+            return None;
+        }
+        let model = self.model().ok()?;
+        if !model.needs_gdn_state() || !model.supports_gdn_graph_mode() {
+            return None;
+        }
+        self.try_generate_with_graphs_qwen35(prompt_tokens, images, gen_config)
+            .map(StreamExt::boxed_local)
+    }
+
+    fn llama_graph_stream<'a>(
+        &'a self,
+        mut guard: tokio::sync::MutexGuard<
+            'a,
+            Option<crate::engine::graphs::graph_session::LlamaGraphSession>,
+        >,
         prompt_tokens: &'a [u32],
         gen_config: &'a crate::config::GenerationConfig,
     ) -> impl futures::Stream<Item = Result<GeneratedToken>> + 'a {
         stream! {
-            if prompt_tokens.is_empty() {
-                return;
-            }
-            let model = self.model()?;
-            if model.needs_gdn_state() {
-                if !model.supports_gdn_graph_mode() {
-                    yield Err(crate::engine::qwen35_unsupported("CUDA graph", None, Some("run without --graphs")));
-                    return;
-                }
-                let inner = self.generate_with_graphs_qwen35(prompt_tokens, &[], gen_config);
-                for await item in inner {
-                    yield item;
-                }
-                return;
-            }
-            // The captured step is the Llama layer stack: a hybrid, MLA or
-            // Mamba model has no graph-mode forward.
-            if model.supports_hybrid_rows() || model.needs_ssm_state() {
-                yield Err(anyhow!(
-                    "CUDA graph decode runs Llama-family and qwen35 models; model type '{}' \
-                     has no graph-mode forward. Run without --graphs",
-                    model.model_type()
-                ));
-                return;
-            }
-
             let max_seq_len = self.config().max_seq_len();
             // Graph mode pre-allocates the KV cache at fixed capacity:
             // num_ctx capped to the model's max_seq_len.
@@ -81,9 +103,6 @@ impl Executor<CudaRuntime> {
             let input = self.create_input_tensor(prompt_tokens)?;
             let client = CudaRuntime::default_client(self.device());
 
-            // One captured graph per executor: the guard is held for the
-            // whole request, so graph-mode requests run one at a time.
-            let mut guard = self.llama_graph_session.lock().await;
             let reuse = guard.as_ref().is_some_and(|s| s.capacity == graph_capacity);
             let (session, prefill_logits) = if reuse {
                 let session = guard.as_mut()
@@ -136,6 +155,63 @@ impl Executor<CudaRuntime> {
                 let is_last = i + 1 == graph_max;
                 let finish_reason = if is_last { Some(FinishReason::Length) } else { None };
                 yield Ok(self.text_token(&mut text, next_token, finish_reason));
+            }
+        }
+    }
+
+    /// Run greedy decode using compute graph capture+replay (CUDA backend).
+    ///
+    /// The first request at a given capacity captures the single-token decode
+    /// step into `llama_graph_session`. Later requests reset the session's
+    /// KV cache in place, prefill their prompt eagerly, and replay the same
+    /// graph. Replay cost is one graph launch per token instead of
+    /// per-kernel dispatch. The session lock is held for the whole stream.
+    ///
+    /// A `qwen35` model takes the arm in `cuda_graphs_qwen35.rs`, which
+    /// captures `forward_qwen35_graph_mode` with an arena.
+    ///
+    /// # Preconditions
+    /// - Model must be Llama or `qwen35` (Mamba2/Hybrid graph mode not yet implemented)
+    /// - `gen_config.is_greedy()` must be true and `gen_config.has_penalties()` false: the replay reads only the argmax token
+    /// - `config.inference.paged_attention` must be false (use `generate_with_graphs_paged` for paged mode)
+    pub fn generate_with_graphs<'a>(
+        &'a self,
+        prompt_tokens: &'a [u32],
+        gen_config: &'a crate::config::GenerationConfig,
+    ) -> impl futures::Stream<Item = Result<GeneratedToken>> + 'a {
+        stream! {
+            if prompt_tokens.is_empty() {
+                return;
+            }
+            let model = self.model()?;
+            if model.needs_gdn_state() {
+                if !model.supports_gdn_graph_mode() {
+                    yield Err(crate::engine::qwen35_unsupported("CUDA graph", None, Some("run without --graphs")));
+                    return;
+                }
+                let inner = self.generate_with_graphs_qwen35(prompt_tokens, &[], gen_config);
+                for await item in inner {
+                    yield item;
+                }
+                return;
+            }
+            // The captured step is the Llama layer stack: a hybrid, MLA or
+            // Mamba model has no graph-mode forward.
+            if model.supports_hybrid_rows() || model.needs_ssm_state() {
+                yield Err(anyhow!(
+                    "CUDA graph decode runs Llama-family and qwen35 models; model type '{}' \
+                     has no graph-mode forward. Run without --graphs",
+                    model.model_type()
+                ));
+                return;
+            }
+
+            // One captured graph per executor: the guard is held for the
+            // whole request, so graph-mode requests run one at a time.
+            let guard = self.llama_graph_session.lock().await;
+            let inner = self.llama_graph_stream(guard, prompt_tokens, gen_config);
+            for await item in inner {
+                yield item;
             }
         }
     }

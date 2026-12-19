@@ -70,10 +70,10 @@ pub async fn serve(
         crate::engine::tensor_parallel::validate_tp_config(tp, None)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
+    #[cfg(not(feature = "cuda"))]
     if file.inference.graphs() == Some(true) {
         tracing::warn!(
-            "inference.graphs applies to `blazr run` and `generate`. blazr serve decodes without \
-             graph capture"
+            "inference.graphs requires a CUDA build; blazr serve will decode without graph capture"
         );
     }
 

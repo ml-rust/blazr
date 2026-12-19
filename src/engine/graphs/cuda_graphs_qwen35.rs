@@ -152,6 +152,39 @@ impl Executor<CudaRuntime> {
         Ok(graph)
     }
 
+    /// Prefill `input` or `plan`, snapshotting the `N - 1` text prefix when
+    /// GDN prefix caching is enabled so both exact-repeat and extension
+    /// prompts hit the cache.
+    fn qwen35_prefill_and_snapshot(
+        &self,
+        prompt_tokens: &[u32],
+        input: &Tensor<CudaRuntime>,
+        plan: Option<&Qwen35PromptPlan<CudaRuntime>>,
+        kv_cache: &mut LayeredKvCache<CudaRuntime>,
+        gdn_state: &mut LayeredGdnState<CudaRuntime>,
+        fed: usize,
+    ) -> Result<Tensor<CudaRuntime>> {
+        let n = prompt_tokens.len();
+        if plan.is_none() && n > 1 && self.gdn_prefix_cache.is_some() {
+            if fed < n - 1 {
+                let prefix_input = self.create_input_tensor(&prompt_tokens[fed..n - 1])?;
+                let _ = self
+                    .qwen35_prefill_at(&prefix_input, fed, kv_cache, gdn_state)
+                    .map_err(|e| anyhow!("qwen35 graph-mode prefix prefill failed: {}", e))?;
+                if let Err(e) = self.store_gdn_prefix(&prompt_tokens[..n - 1], kv_cache, gdn_state)
+                {
+                    tracing::warn!("qwen35 graph-mode GDN prefix cache insert skipped: {e}");
+                }
+            }
+            let last_input = self.create_input_tensor(&prompt_tokens[n - 1..])?;
+            self.qwen35_prefill_at(&last_input, n - 1, kv_cache, gdn_state)
+                .map_err(|e| anyhow!("qwen35 graph-mode suffix prefill failed: {}", e))
+        } else {
+            self.qwen35_prefill(input, plan, kv_cache, gdn_state)
+                .map_err(|e| anyhow!("qwen35 graph-mode prefill failed: {}", e))
+        }
+    }
+
     /// Reset the session caches, prefill `input` or `plan`, and set the
     /// decode position and scalars for the first replay. Returns the prefill
     /// logits.
@@ -159,15 +192,27 @@ impl Executor<CudaRuntime> {
         &self,
         client: &CudaClient,
         session: &mut Qwen35GraphSession,
+        prompt_tokens: &[u32],
         input: &Tensor<CudaRuntime>,
         plan: Option<&Qwen35PromptPlan<CudaRuntime>>,
     ) -> Result<Tensor<CudaRuntime>> {
-        let logits = self.qwen35_reset_and_prefill(
-            client,
+        session.kv_cache.reset();
+        session
+            .gdn_state
+            .reset(client)
+            .map_err(|e| anyhow!("qwen35 GDN state reset failed: {}", e))?;
+        let fed = if plan.is_none() {
+            self.restore_gdn_prefix(prompt_tokens, &mut session.kv_cache, &mut session.gdn_state)?
+        } else {
+            0
+        };
+        let logits = self.qwen35_prefill_and_snapshot(
+            prompt_tokens,
             input,
             plan,
             &mut session.kv_cache,
             &mut session.gdn_state,
+            fed,
         )?;
         let seq_len = session.kv_cache.seq_len();
         let rope_pos = Self::qwen35_first_rope_pos(plan, &session.kv_cache);
@@ -190,6 +235,7 @@ impl Executor<CudaRuntime> {
     fn qwen35_build_session(
         &self,
         client: &CudaClient,
+        prompt_tokens: &[u32],
         input: &Tensor<CudaRuntime>,
         plan: Option<&Qwen35PromptPlan<CudaRuntime>>,
         capacity: usize,
@@ -197,9 +243,14 @@ impl Executor<CudaRuntime> {
         let (mut kv_cache, mut gdn_state) = self.qwen35_caches(capacity, capacity)?;
 
         let t0 = std::time::Instant::now();
-        let warm_logits = self
-            .qwen35_prefill(input, plan, &mut kv_cache, &mut gdn_state)
-            .map_err(|e| anyhow!("qwen35 graph-mode prefill failed: {}", e))?;
+        let warm_logits = self.qwen35_prefill_and_snapshot(
+            prompt_tokens,
+            input,
+            plan,
+            &mut kv_cache,
+            &mut gdn_state,
+            0,
+        )?;
         tracing::info!(
             "qwen35 graph-mode prefill: {:?} (seq_len={})",
             t0.elapsed(),
@@ -334,8 +385,38 @@ impl Executor<CudaRuntime> {
     /// # Preconditions
     /// - `self.model().supports_gdn_graph_mode()` is true
     /// - `gen_config.is_greedy()` is true and `gen_config.has_penalties()` is false: this loop samples each step greedily
+    /// Non-blocking variant of [`Self::generate_with_graphs_qwen35`].
+    ///
+    /// Returns `None` immediately when `qwen35_graph_session` is already held
+    /// by another request so callers can fall back to eager decode.
+    pub(in crate::engine) fn try_generate_with_graphs_qwen35<'a>(
+        &'a self,
+        prompt_tokens: &'a [u32],
+        images: &'a [Vec<u8>],
+        gen_config: &'a crate::config::GenerationConfig,
+    ) -> Option<impl futures::Stream<Item = Result<GeneratedToken>> + 'a> {
+        let guard = self.qwen35_graph_session.try_lock().ok()?;
+        Some(self.qwen35_graph_stream(guard, prompt_tokens, images, gen_config))
+    }
+
     pub(in crate::engine) fn generate_with_graphs_qwen35<'a>(
         &'a self,
+        prompt_tokens: &'a [u32],
+        images: &'a [Vec<u8>],
+        gen_config: &'a crate::config::GenerationConfig,
+    ) -> impl futures::Stream<Item = Result<GeneratedToken>> + 'a {
+        stream! {
+            let guard = self.qwen35_graph_session.lock().await;
+            let inner = self.qwen35_graph_stream(guard, prompt_tokens, images, gen_config);
+            for await item in inner {
+                yield item;
+            }
+        }
+    }
+
+    fn qwen35_graph_stream<'a>(
+        &'a self,
+        mut guard: tokio::sync::MutexGuard<'a, Option<Qwen35GraphSession>>,
         prompt_tokens: &'a [u32],
         images: &'a [Vec<u8>],
         gen_config: &'a crate::config::GenerationConfig,
@@ -362,17 +443,21 @@ impl Executor<CudaRuntime> {
             let input = self.create_input_tensor(prompt_tokens)?;
             let client = CudaRt::default_client(self.device());
 
-            let mut guard = self.qwen35_graph_session.lock().await;
             let reuse = guard.as_ref().is_some_and(|s| s.capacity == graph_capacity);
             let (session, prefill_logits) = if reuse {
                 let session = guard.as_mut()
                     .ok_or_else(|| anyhow!("qwen35 graph session missing after reuse check"))?;
-                let logits = self.qwen35_session_prefill(&client, session, &input, plan.as_ref())?;
+                let logits = self.qwen35_session_prefill(&client, session, prompt_tokens, &input, plan.as_ref())?;
                 (session, logits)
             } else {
                 *guard = None;
-                let (session, logits) =
-                    self.qwen35_build_session(&client, &input, plan.as_ref(), graph_capacity)?;
+                let (session, logits) = self.qwen35_build_session(
+                    &client,
+                    prompt_tokens,
+                    &input,
+                    plan.as_ref(),
+                    graph_capacity,
+                )?;
                 (guard.insert(session), logits)
             };
             drop(plan);

@@ -26,6 +26,7 @@ use boostr::{CudaRuntime, SamplingScratch, Tensor};
 
 use crate::config::GenerationConfig;
 
+use super::gdn_prefix_cache::{GdnPrefixCache, GdnPrefixCacheConfig};
 use super::lane_prefill::PendingPrefill;
 use crate::engine::executor::Executor;
 use crate::engine::sampler::sampler_state::SamplerState;
@@ -70,6 +71,9 @@ pub struct Qwen35LaneSession {
     pub(in crate::engine) requests: Vec<Option<LaneRequest>>,
     /// The prompt part-way through a chunked prefill, if one is running.
     pub(in crate::engine) pending: Option<PendingPrefill>,
+    /// Bounded LRU cache of exact-prefix `(kv, gdn)` snapshots for text-only
+    /// prompts. `None` when disabled by config.
+    pub(in crate::engine) prefix_cache: Option<GdnPrefixCache<CudaRuntime>>,
 }
 
 impl Qwen35LaneSession {
@@ -105,10 +109,19 @@ impl Qwen35LaneSession {
         })
         .map_err(|e| anyhow!("opening a {lanes}-lane qwen35 decode session failed: {e}"))?;
         exec.note_graph_captures(decode.graph_captures());
+        let inf = &exec.config().inference;
+        let cache_cfg = GdnPrefixCacheConfig {
+            max_slots: inf.gdn_prefix_cache_max_slots,
+            max_bytes: inf.gdn_prefix_cache_max_mb.saturating_mul(1024 * 1024),
+        };
+        let prefix_cache = cache_cfg
+            .is_enabled()
+            .then(|| GdnPrefixCache::new(cache_cfg));
         Ok(Self {
             decode,
             requests: (0..lanes).map(|_| None).collect(),
             pending: None,
+            prefix_cache,
         })
     }
 

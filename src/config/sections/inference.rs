@@ -61,6 +61,16 @@ pub struct InferenceConfig {
     #[serde(default = "default_ram_tier_capacity")]
     pub gpu_prefix_cache_ram_tier: usize,
 
+    /// Maximum number of exact-prefix `(conv, ssm, kv)` snapshots retained for
+    /// Qwen3.5 decode lanes. `0` disables lane prefix snapshotting.
+    #[serde(default)]
+    pub gdn_prefix_cache_max_slots: usize,
+
+    /// Maximum device memory in MiB retained for Qwen3.5 lane prefix snapshots.
+    /// `0` disables lane prefix snapshotting.
+    #[serde(default)]
+    pub gdn_prefix_cache_max_mb: usize,
+
     /// Prompt tokens per prefill forward. Default: 512.
     ///
     /// Every prefill path runs a longer prompt in chunks of this many
@@ -191,6 +201,8 @@ impl Default for InferenceConfig {
             max_cached_blocks: default_max_cached_blocks(),
             gpu_prefix_cache: false,
             gpu_prefix_cache_ram_tier: default_ram_tier_capacity(),
+            gdn_prefix_cache_max_slots: 0,
+            gdn_prefix_cache_max_mb: 0,
             prefill_chunk_size: default_prefill_chunk_size(),
             kv_pool_blocks: 0,
             decode_idle_timeout_secs: default_decode_idle_timeout_secs(),

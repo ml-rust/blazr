@@ -1,5 +1,6 @@
 //! Lane decode: the shared lane queue, `qwen35` lanes, and `hybrid` lanes.
 
+pub mod gdn_prefix_cache;
 pub(super) mod hybrid_lane_admit;
 pub(super) mod hybrid_lane_engine;
 pub(super) mod lane_api;

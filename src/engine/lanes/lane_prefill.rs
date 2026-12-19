@@ -29,6 +29,7 @@ use boostr::{CudaRuntime, Tensor};
 
 use crate::config::GenerationConfig;
 
+use super::gdn_prefix_cache::{clone_gdn_state, clone_kv_prefix, snapshot_bytes};
 use super::lane_session::{LaneAdmitted, LaneRequest, Qwen35LaneSession};
 use crate::engine::executor::Executor;
 
@@ -64,9 +65,15 @@ impl Qwen35LaneSession {
         gen_config: &GenerationConfig,
     ) -> Result<LaneAdmitted> {
         self.check_admit(prompt_tokens.len())?;
-        let input = exec.create_input_tensor(prompt_tokens)?;
         let (mut kv, mut gdn) = exec.qwen35_caches(prompt_tokens.len(), self.capacity())?;
-        let logits = exec.qwen35_prefill(&input, None, &mut kv, &mut gdn)?;
+        let fed = self.restore_prefix_snapshot(exec, prompt_tokens, &mut kv, &mut gdn)?;
+        let logits = if fed == 0 {
+            let input = exec.create_input_tensor(prompt_tokens)?;
+            exec.qwen35_prefill(&input, None, &mut kv, &mut gdn)?
+        } else {
+            let suffix = exec.create_input_tensor(&prompt_tokens[fed..])?;
+            exec.qwen35_prefill_at(&suffix, fed, &mut kv, &mut gdn)?
+        };
         self.install_prefilled(exec, prompt_tokens, gen_config, kv, gdn, &logits)
     }
 
@@ -96,13 +103,14 @@ impl Qwen35LaneSession {
             ));
         }
         self.check_admit(prompt_tokens.len())?;
-        let (kv, gdn) = exec.qwen35_caches(prompt_tokens.len(), self.capacity())?;
+        let (mut kv, mut gdn) = exec.qwen35_caches(prompt_tokens.len(), self.capacity())?;
+        let fed = self.restore_prefix_snapshot(exec, prompt_tokens, &mut kv, &mut gdn)?;
         self.pending = Some(PendingPrefill {
             prompt_tokens: prompt_tokens.to_vec(),
             gen_config: gen_config.clone(),
             kv,
             gdn,
-            fed: 0,
+            fed,
         });
         Ok(())
     }
@@ -138,7 +146,7 @@ impl Qwen35LaneSession {
         };
 
         let total = pending.prompt_tokens.len();
-        let end = (pending.fed + chunk_size).min(total);
+        let end = pending.fed.saturating_add(chunk_size).min(total);
         let chunk = &pending.prompt_tokens[pending.fed..end];
         let input = exec.create_input_tensor(chunk)?;
         if end < total {
@@ -165,6 +173,73 @@ impl Qwen35LaneSession {
     /// Drop a running chunked prefill and everything it allocated.
     pub fn cancel_admit(&mut self) {
         self.pending = None;
+    }
+
+    /// Drop every cached prefix snapshot held by this session.
+    pub fn clear_prefix_cache(&mut self) {
+        if let Some(cache) = self.prefix_cache.as_mut() {
+            cache.clear();
+        }
+    }
+
+    /// Snapshot batch-1 `(kv, gdn)` at exact text-only `prefix_tokens`.
+    ///
+    /// Returns `Ok(false)` when caching is disabled, `prefix_tokens` is empty,
+    /// or the snapshot exceeds the byte budget. Never slices a shorter prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the model lacks a GDN config or the clone fails.
+    pub fn record_prefix_snapshot(
+        &mut self,
+        exec: &Executor<CudaRuntime>,
+        prefix_tokens: &[u32],
+        kv: &LayeredKvCache<CudaRuntime>,
+        gdn: &LayeredGdnState<CudaRuntime>,
+    ) -> Result<bool> {
+        let Some(cache) = self.prefix_cache.as_mut() else {
+            return Ok(false);
+        };
+        let prefix_len = prefix_tokens.len();
+        if prefix_len == 0 || prefix_len > kv.seq_len() {
+            return Ok(false);
+        }
+        let bytes = snapshot_bytes(kv, gdn, prefix_len);
+        if bytes > cache.config().max_bytes {
+            return Ok(false);
+        }
+        let gdn_config = exec
+            .model()?
+            .gdn_config()
+            .ok_or_else(|| anyhow!("qwen35 model missing GDN config for prefix snapshot"))?;
+        let client = LaneDecodeSession::client(exec.device());
+        let kv_snap = clone_kv_prefix(&client, kv, prefix_len)?;
+        let gdn_snap = clone_gdn_state(&client, gdn, gdn_config)?;
+        Ok(cache.insert(prefix_tokens.to_vec(), kv_snap, gdn_snap, bytes))
+    }
+
+    /// Restore the longest strict text-only prefix snapshot into `(kv, gdn)`.
+    ///
+    /// Returns the restored token count, or `0` on a miss or when disabled.
+    fn restore_prefix_snapshot(
+        &mut self,
+        exec: &Executor<CudaRuntime>,
+        prompt_tokens: &[u32],
+        kv: &mut LayeredKvCache<CudaRuntime>,
+        gdn: &mut LayeredGdnState<CudaRuntime>,
+    ) -> Result<usize> {
+        let Some(cache) = self.prefix_cache.as_mut() else {
+            return Ok(0);
+        };
+        let Some(entry) = cache.lookup_longest(prompt_tokens) else {
+            return Ok(0);
+        };
+        let client = LaneDecodeSession::client(exec.device());
+        kv.install_lane(&entry.kv, 0, &client)
+            .map_err(|e| anyhow!("restoring cached KV prefix into qwen35 scratch: {e}"))?;
+        gdn.install_lane(&client, 0, &entry.gdn)
+            .map_err(|e| anyhow!("restoring cached GDN prefix into qwen35 scratch: {e}"))?;
+        Ok(entry.tokens.len())
     }
 
     /// Reject a prompt this session cannot admit.

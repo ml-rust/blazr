@@ -171,6 +171,7 @@ pub(crate) fn config_from_gguf_metadata(gguf: &mut Gguf) -> Result<BlazrConfig> 
             d_rope,
             sliding_window: None,
             use_alibi,
+            rope_sections: None,
         })
     };
 

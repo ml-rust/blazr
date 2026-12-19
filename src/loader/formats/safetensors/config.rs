@@ -143,6 +143,7 @@ fn detected_to_universal(
             d_rope: detected.d_rope,
             sliding_window: None,
             use_alibi: false,
+            rope_sections: None,
         })
     } else {
         None

@@ -62,12 +62,16 @@ pub struct InferenceConfig {
     pub gpu_prefix_cache_ram_tier: usize,
 
     /// Maximum number of exact-prefix `(conv, ssm, kv)` snapshots retained for
-    /// Qwen3.5 decode lanes. `0` disables lane prefix snapshotting.
+    /// Qwen3.5 decode lanes. `0` uses the bounded default (`4` slots) in
+    /// `Executor::assemble` when `prefix_cache = true`. Set
+    /// `prefix_cache = false` to disable snapshotting.
     #[serde(default)]
     pub gdn_prefix_cache_max_slots: usize,
 
     /// Maximum device memory in MiB retained for Qwen3.5 lane prefix snapshots.
-    /// `0` disables lane prefix snapshotting.
+    /// `0` uses the bounded default (`512` MiB) in `Executor::assemble` when
+    /// `prefix_cache = true`. Set `prefix_cache = false` to disable
+    /// snapshotting.
     #[serde(default)]
     pub gdn_prefix_cache_max_mb: usize,
 

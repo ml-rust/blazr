@@ -104,6 +104,9 @@ pub struct Executor<R: Runtime<DType = DType>> {
     pub(crate) paged_pool: std::sync::OnceLock<LayeredPagedKvCache<R>>,
     /// Shared prefix cache for paged attention (persists across requests)
     pub(crate) prefix_cache: Option<std::sync::Mutex<PrefixCache<CpuBlockAllocator>>>,
+    /// Shared exact-prefix cache for single-sequence Qwen3.5 GDN + KV state.
+    pub(crate) gdn_prefix_cache:
+        Option<std::sync::Mutex<crate::engine::lanes::gdn_prefix_cache::GdnPrefixCache<R>>>,
     /// Vision tower for image inputs, loaded from `inference.mmproj`.
     pub(crate) vision_tower: Option<Arc<VisionTower<R>>>,
     /// The draft model of `drafter: model`, shared by every request.
@@ -226,6 +229,34 @@ where
         pools: KvPools,
     ) -> Self {
         let chat_template = ChatTemplate::from_model_type(config.model_type());
+        const DEFAULT_GDN_PREFIX_CACHE_SLOTS: usize = 4;
+        const DEFAULT_GDN_PREFIX_CACHE_BYTES: usize = 512 * 1024 * 1024;
+        let gdn_prefix_cache = if !config.inference.prefix_cache {
+            None
+        } else if config.inference.gdn_prefix_cache_max_slots > 0
+            && config.inference.gdn_prefix_cache_max_mb > 0
+        {
+            Some(std::sync::Mutex::new(
+                crate::engine::lanes::gdn_prefix_cache::GdnPrefixCache::new(
+                    crate::engine::lanes::gdn_prefix_cache::GdnPrefixCacheConfig {
+                        max_slots: config.inference.gdn_prefix_cache_max_slots,
+                        max_bytes: config
+                            .inference
+                            .gdn_prefix_cache_max_mb
+                            .saturating_mul(1024 * 1024),
+                    },
+                ),
+            ))
+        } else {
+            Some(std::sync::Mutex::new(
+                crate::engine::lanes::gdn_prefix_cache::GdnPrefixCache::new(
+                    crate::engine::lanes::gdn_prefix_cache::GdnPrefixCacheConfig {
+                        max_slots: DEFAULT_GDN_PREFIX_CACHE_SLOTS,
+                        max_bytes: DEFAULT_GDN_PREFIX_CACHE_BYTES,
+                    },
+                ),
+            ))
+        };
         Self {
             model,
             config,
@@ -236,6 +267,7 @@ where
             shared_allocator: pools.shared_allocator,
             paged_pool: std::sync::OnceLock::new(),
             prefix_cache: pools.prefix_cache,
+            gdn_prefix_cache,
             vision_tower: None,
             draft: None,
             grammar_vocab: std::sync::OnceLock::new(),

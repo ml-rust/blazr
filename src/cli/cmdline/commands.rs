@@ -179,6 +179,11 @@ pub enum Commands {
         #[arg(long, value_enum)]
         reasoning_format: Option<crate::config::ReasoningFormat>,
 
+        /// Use compute graph capture for greedy decode
+        /// [default: inference.graphs]
+        #[arg(long)]
+        graphs: bool,
+
         #[command(flatten)]
         vision: VisionArgs,
 
@@ -409,9 +414,20 @@ mod tests {
             _ => panic!("expected Commands::Serve"),
         }
 
+        let cli = Cli::try_parse_from(["blazr", "serve", "--graphs"]).unwrap();
+        match cli.command {
+            Commands::Serve { graphs, .. } => assert!(graphs),
+            _ => panic!("expected Commands::Serve"),
+        }
+
         let cli = Cli::try_parse_from(["blazr", "serve"]).unwrap();
         match cli.command {
-            Commands::Serve { max_loaded, .. } => assert_eq!(max_loaded, None),
+            Commands::Serve {
+                max_loaded, graphs, ..
+            } => {
+                assert_eq!(max_loaded, None);
+                assert!(!graphs);
+            }
             _ => panic!("expected Commands::Serve"),
         }
     }

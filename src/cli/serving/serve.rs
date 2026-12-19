@@ -44,6 +44,7 @@ pub async fn serve(
         tensor_parallel_size,
         data_parallel,
         max_loaded,
+        graphs,
         server: server_config,
         reasoning_format_flag,
         api_key,
@@ -71,7 +72,7 @@ pub async fn serve(
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     #[cfg(not(feature = "cuda"))]
-    if file.inference.graphs() == Some(true) {
+    if graphs || file.inference.graphs() == Some(true) {
         tracing::warn!(
             "inference.graphs requires a CUDA build; blazr serve will decode without graph capture"
         );
@@ -85,12 +86,16 @@ pub async fn serve(
     let device = crate::runtime::open_device(gpu_index)?;
 
     // The model scheduler. Data-parallel replicas build theirs the same way.
+    let mut inference = file.inference.clone();
+    if graphs {
+        inference.set_graphs(true);
+    }
     let scheduler_settings = SchedulerSettings {
         operator_model: model.clone(),
         model_dir,
         num_ctx,
         chat_template,
-        inference: file.inference.clone(),
+        inference,
         tensor_parallel_size,
         vision,
         dtype,

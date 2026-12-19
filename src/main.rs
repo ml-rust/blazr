@@ -141,6 +141,7 @@ async fn run() -> Result<()> {
             tts_continuous_capacity,
             voice_dir,
             reasoning_format,
+            graphs,
             vision,
             dtype,
             decision,
@@ -160,6 +161,7 @@ async fn run() -> Result<()> {
                 voice_dir,
                 data_parallel,
                 max_loaded,
+                graphs,
                 dtype: dtype.dtype,
                 decision: decision.into_flags(),
             };

@@ -90,6 +90,12 @@ impl InferenceOverlay {
         self.value("graphs").and_then(Value::as_bool)
     }
 
+    /// Override `graphs` in this overlay (used by `--graphs`).
+    pub fn set_graphs(&mut self, enabled: bool) {
+        self.values
+            .insert("graphs".to_string(), Value::Bool(enabled));
+    }
+
     /// Write each set key over `target`. Keys the file omits keep the
     /// model's value. `dtype` is a request the loader already resolved, so
     /// the loader's value stays.

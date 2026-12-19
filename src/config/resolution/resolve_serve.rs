@@ -25,6 +25,7 @@ pub struct ServeFlags {
     pub voice_dir: Option<PathBuf>,
     pub data_parallel: Option<usize>,
     pub max_loaded: Option<usize>,
+    pub graphs: bool,
     pub dtype: Option<boostr::DType>,
     pub decision: DecisionFlags,
 }
@@ -47,6 +48,8 @@ pub struct ServeSettings {
     pub data_parallel: usize,
     /// `--max-loaded`, then `inference.max_loaded`, then 1.
     pub max_loaded: usize,
+    /// `--graphs`. Absent leaves `inference.graphs`.
+    pub graphs: bool,
     /// The `server` section with each given flag written over it.
     pub server: ServerConfig,
     /// `--reasoning-format`, kept apart so a reload of the file never
@@ -100,6 +103,7 @@ pub fn resolve_serve(
         tensor_parallel_size,
         data_parallel,
         max_loaded,
+        graphs: flags.graphs,
         server,
         reasoning_format_flag: flags.reasoning_format,
         api_key: flags.api_key.or_else(|| env.api_key.clone()),

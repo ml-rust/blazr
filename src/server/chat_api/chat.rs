@@ -38,6 +38,9 @@ pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChatRequest>,
 ) -> Response {
+    if let Some(key) = request.prompt_cache_key.as_deref() {
+        tracing::debug!(model = %request.model, prompt_cache_key = %key, "chat request prefix-cache hint");
+    }
     let prepared = match prepare_chat(&state, &request).await {
         Ok(prepared) => prepared,
         Err(response) => return *response,
@@ -194,7 +197,7 @@ async fn complete_reply(
         id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
         object: "chat.completion".to_string(),
         created: chrono::Utc::now().timestamp(),
-        model: model_name.clone(),
+        model: model_name,
         choices,
         thinking,
         usage: Usage {
@@ -213,14 +216,14 @@ async fn complete_reply(
         done_reason: Some(done_reason),
     };
     record_generation_metrics(
-        &model_name,
+        &response.model,
         &request.user,
         total_prompt_tokens,
         total_completion_tokens,
         first_prompt_eval_ms,
         elapsed,
     );
-    apply_keep_alive(state, &model_name, &request.keep_alive).await;
+    apply_keep_alive(state, &response.model, &request.keep_alive).await;
     (StatusCode::OK, Json(response)).into_response()
 }
 

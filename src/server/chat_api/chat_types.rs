@@ -120,6 +120,9 @@ pub struct ChatRequest {
     /// variant, both must name the same adapter.
     #[serde(default)]
     pub lora_adapter: Option<String>,
+    /// Optional client hint for prefix-cache affinity across requests.
+    #[serde(default)]
+    pub prompt_cache_key: Option<String>,
     /// The code after the gap of a fill-in-the-middle request. With `raw`
     /// set, the joined message text is the prefix and the prompt takes the
     /// tokenizer's FIM markers. Set by a dialect adapter, never from JSON.
@@ -407,5 +410,12 @@ mod tests {
         ));
         let auto = ToolChoice::Mode(ToolMode::Auto);
         assert_eq!(req.constraint(&auto), Ok(None));
+    }
+
+    #[test]
+    fn prompt_cache_key_is_optional() {
+        assert_eq!(request(json!({})).prompt_cache_key, None);
+        let req = request(json!({"prompt_cache_key": "sess-1"}));
+        assert_eq!(req.prompt_cache_key.as_deref(), Some("sess-1"));
     }
 }

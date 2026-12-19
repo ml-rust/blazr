@@ -16,7 +16,8 @@ use boostr::{DType, Runtime};
 use splintr::AnyTokenizer;
 
 use super::vision_embed_cache::{
-    clone_image_embeds, VisionEmbedCache, VisionEmbedCacheConfig, VisionEmbedKey,
+    clone_image_embeds, compute_media_digest, VisionEmbedCache, VisionEmbedCacheConfig,
+    VisionEmbedKey,
 };
 
 /// Text of the marker before an image's rows.
@@ -145,14 +146,15 @@ where
     /// Encode preprocessed images using the bounded LRU embedding cache.
     ///
     /// `raw_images[i]` corresponds to `images[i]`. Lookups key on raw image
-    /// bytes and active token limits. The cache mutex is never held across the
-    /// vision-tower forward pass.
+    /// bytes and active token limits. Returns the embeddings and one combined
+    /// SHA-256 media digest built from each image's cached key digest. The
+    /// cache mutex is never held across the vision-tower forward pass.
     pub fn encode_cached<C>(
         &self,
         client: &C,
         raw_images: &[Vec<u8>],
         images: &[PreprocessedImage],
-    ) -> Result<Vec<ImageEmbeds<R>>>
+    ) -> Result<(Vec<ImageEmbeds<R>>, [u8; 32])>
     where
         C: ModelClient<R>,
     {
@@ -166,8 +168,10 @@ where
         let min_tokens = self.config.image_min_tokens;
         let max_tokens = self.config.image_max_tokens;
         let mut out = Vec::with_capacity(images.len());
+        let mut image_sha256s = Vec::with_capacity(images.len());
         for (index, (raw, image)) in raw_images.iter().zip(images.iter()).enumerate() {
             let key = VisionEmbedKey::new(raw, min_tokens, max_tokens);
+            image_sha256s.push(key.sha256);
             let cached = {
                 let mut cache = self
                     .embed_cache
@@ -197,7 +201,8 @@ where
             }
             out.push(entry);
         }
-        Ok(out)
+        let media_digest = compute_media_digest(min_tokens, max_tokens, &image_sha256s);
+        Ok((out, media_digest))
     }
 
     /// Check that each marker id appears exactly `n_images` times in `ids`:

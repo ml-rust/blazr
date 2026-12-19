@@ -39,7 +39,11 @@ impl GdnPrefixCacheConfig {
 pub struct GdnPrefixEntry<R: Runtime<DType = DType>> {
     /// Exact prompt prefix tokens represented by `kv` and `gdn`.
     pub tokens: Vec<u32>,
-    /// Batch-1 attention KV cache covering `0..tokens.len()`.
+    /// Combined SHA-256 digest of multimodal inputs, or `None` for text-only prefixes.
+    pub media_digest: Option<[u8; 32]>,
+    /// KV-slot minus rope-position lag accumulated by the cached prefix (`0` for text-only).
+    pub rope_lag: usize,
+    /// Batch-1 attention KV cache covering `0..kv.seq_len()`.
     pub kv: LayeredKvCache<R>,
     /// Batch-1 GDN `(conv, ssm)` state at the end of `tokens`.
     pub gdn: LayeredGdnState<R>,
@@ -97,11 +101,17 @@ impl<R: Runtime<DType = DType>> GdnPrefixCache<R> {
         self.used_bytes = 0;
     }
 
-    /// Find the longest stored snapshot that is a strict prefix of `prompt`.
+    /// Find the longest stored snapshot that is a strict prefix of `prompt`
+    /// with an exact `media_digest` match.
     ///
     /// Returns `None` when the cache is disabled, empty, or holds no entry
-    /// with `entry.tokens.len() < prompt.len()` and exact token equality.
-    pub fn lookup_longest(&mut self, prompt: &[u32]) -> Option<&GdnPrefixEntry<R>> {
+    /// with `entry.tokens.len() < prompt.len()`, exact token equality, and
+    /// `entry.media_digest == media_digest`.
+    pub fn lookup_longest(
+        &mut self,
+        prompt: &[u32],
+        media_digest: Option<[u8; 32]>,
+    ) -> Option<&GdnPrefixEntry<R>> {
         if !self.config.is_enabled() || self.len == 0 || prompt.len() < 2 {
             return None;
         }
@@ -111,6 +121,9 @@ impl<R: Runtime<DType = DType>> GdnPrefixCache<R> {
             for (idx, entry) in bucket.iter().enumerate() {
                 let prefix_len = entry.tokens.len();
                 if prefix_len == 0 || prefix_len >= prompt.len() {
+                    continue;
+                }
+                if entry.media_digest != media_digest {
                     continue;
                 }
                 if best.is_some_and(|(_, _, best_len)| prefix_len <= best_len) {
@@ -131,13 +144,15 @@ impl<R: Runtime<DType = DType>> GdnPrefixCache<R> {
         Some(entry)
     }
 
-    /// Insert or replace a snapshot for `tokens`.
+    /// Insert or replace a snapshot for `(tokens, media_digest)`.
     ///
     /// Returns `false` without evicting existing entries when caching is
     /// disabled, `tokens` is empty, or `bytes > config.max_bytes`.
     pub fn insert(
         &mut self,
         tokens: Vec<u32>,
+        media_digest: Option<[u8; 32]>,
+        rope_lag: usize,
         kv: LayeredKvCache<R>,
         gdn: LayeredGdnState<R>,
         bytes: usize,
@@ -146,15 +161,15 @@ impl<R: Runtime<DType = DType>> GdnPrefixCache<R> {
             return false;
         }
 
-        let hash = hash_tokens(&tokens);
+        let hash = hash_prefix_key(&tokens, media_digest);
         self.clock = self.clock.saturating_add(1);
         let tick = self.clock;
 
-        if let Some(existing_pos) = self
-            .buckets
-            .get(&hash)
-            .and_then(|bucket| bucket.iter().position(|e| e.tokens == tokens))
-        {
+        if let Some(existing_pos) = self.buckets.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .position(|e| e.tokens == tokens && e.media_digest == media_digest)
+        }) {
             if let Some(bucket) = self.buckets.get_mut(&hash) {
                 let old = bucket.remove(existing_pos);
                 self.len = self.len.saturating_sub(1);
@@ -175,6 +190,8 @@ impl<R: Runtime<DType = DType>> GdnPrefixCache<R> {
 
         self.buckets.entry(hash).or_default().push(GdnPrefixEntry {
             tokens,
+            media_digest,
+            rope_lag,
             kv,
             gdn,
             bytes,
@@ -213,6 +230,11 @@ impl<R: Runtime<DType = DType>> GdnPrefixCache<R> {
 
 /// FNV-1a 64-bit hash over `tokens`, mixing in length.
 pub fn hash_tokens(tokens: &[u32]) -> u64 {
+    hash_prefix_key(tokens, None)
+}
+
+/// FNV-1a 64-bit hash over `(tokens, media_digest)`, mixing in token length.
+pub fn hash_prefix_key(tokens: &[u32], media_digest: Option<[u8; 32]>) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = OFFSET_BASIS;
@@ -225,6 +247,20 @@ pub fn hash_tokens(tokens: &[u32]) -> u64 {
     for byte in (tokens.len() as u64).to_le_bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(PRIME);
+    }
+    match media_digest {
+        None => {
+            hash ^= 0u64;
+            hash = hash.wrapping_mul(PRIME);
+        }
+        Some(digest) => {
+            hash ^= 1u64;
+            hash = hash.wrapping_mul(PRIME);
+            for byte in digest {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(PRIME);
+            }
+        }
     }
     hash
 }
@@ -456,19 +492,21 @@ mod tests {
             max_slots: 4,
             max_bytes: bytes * 4,
         });
-        assert!(cache.insert(vec![10, 20, 30], kv, gdn, bytes));
+        assert!(cache.insert(vec![10, 20, 30], None, 0, kv, gdn, bytes));
 
         // Exact length equal to prompt length must miss (no suffix left).
-        assert!(cache.lookup_longest(&[10, 20, 30]).is_none());
+        assert!(cache.lookup_longest(&[10, 20, 30], None).is_none());
         // Shorter prompt must miss.
-        assert!(cache.lookup_longest(&[10, 20]).is_none());
+        assert!(cache.lookup_longest(&[10, 20], None).is_none());
         // Different token sequence must miss.
-        assert!(cache.lookup_longest(&[10, 21, 30, 40]).is_none());
+        assert!(cache.lookup_longest(&[10, 21, 30, 40], None).is_none());
         // Strict prefix must hit.
         let hit = cache
-            .lookup_longest(&[10, 20, 30, 40])
+            .lookup_longest(&[10, 20, 30, 40], None)
             .ok_or_else(|| anyhow!("expected prefix hit"))?;
         assert_eq!(hit.tokens, vec![10, 20, 30]);
+        assert_eq!(hit.media_digest, None);
+        assert_eq!(hit.rope_lag, 0);
         Ok(())
     }
 
@@ -481,12 +519,14 @@ mod tests {
             max_bytes: bytes * 4,
         });
         let stored_tokens = vec![1, 2, 3];
-        let colliding_hash = hash_tokens(&stored_tokens);
+        let colliding_hash = hash_prefix_key(&stored_tokens, None);
         // Place an entry under the hash of [1, 2, 3] with different tokens.
         cache.buckets.insert(
             colliding_hash,
             vec![GdnPrefixEntry {
                 tokens: vec![9, 9, 9],
+                media_digest: None,
+                rope_lag: 0,
                 kv,
                 gdn,
                 bytes,
@@ -496,9 +536,9 @@ mod tests {
         cache.len = 1;
         cache.used_bytes = bytes;
 
-        assert!(cache.lookup_longest(&[1, 2, 3, 4]).is_none());
+        assert!(cache.lookup_longest(&[1, 2, 3, 4], None).is_none());
         let hit = cache
-            .lookup_longest(&[9, 9, 9, 4])
+            .lookup_longest(&[9, 9, 9, 4], None)
             .ok_or_else(|| anyhow!("expected hit for exact stored tokens"))?;
         assert_eq!(hit.tokens, vec![9, 9, 9]);
         Ok(())
@@ -518,21 +558,21 @@ mod tests {
             max_slots: 2,
             max_bytes: b1 + b2 + b3,
         });
-        assert!(slot_cache.insert(vec![1, 1], kv1, gdn1, b1));
-        assert!(slot_cache.insert(vec![2, 2], kv2, gdn2, b2));
+        assert!(slot_cache.insert(vec![1, 1], None, 0, kv1, gdn1, b1));
+        assert!(slot_cache.insert(vec![2, 2], None, 0, kv2, gdn2, b2));
         // Touch [1, 1] so [2, 2] becomes LRU.
-        assert!(slot_cache.lookup_longest(&[1, 1, 9]).is_some());
-        assert!(slot_cache.insert(vec![3, 3], kv3, gdn3, b3));
+        assert!(slot_cache.lookup_longest(&[1, 1, 9], None).is_some());
+        assert!(slot_cache.insert(vec![3, 3], None, 0, kv3, gdn3, b3));
         assert_eq!(slot_cache.len(), 2);
-        assert!(slot_cache.lookup_longest(&[2, 2, 9]).is_none());
-        assert!(slot_cache.lookup_longest(&[1, 1, 9]).is_some());
-        assert!(slot_cache.lookup_longest(&[3, 3, 9]).is_some());
+        assert!(slot_cache.lookup_longest(&[2, 2, 9], None).is_none());
+        assert!(slot_cache.lookup_longest(&[1, 1, 9], None).is_some());
+        assert!(slot_cache.lookup_longest(&[3, 3, 9], None).is_some());
 
         // Oversized single entry must be rejected without evicting existing entries.
-        assert!(!slot_cache.insert(vec![9; 32], kv_big, gdn_big, b_big));
+        assert!(!slot_cache.insert(vec![9; 32], None, 0, kv_big, gdn_big, b_big));
         assert_eq!(slot_cache.len(), 2);
-        assert!(slot_cache.lookup_longest(&[1, 1, 9]).is_some());
-        assert!(slot_cache.lookup_longest(&[3, 3, 9]).is_some());
+        assert!(slot_cache.lookup_longest(&[1, 1, 9], None).is_some());
+        assert!(slot_cache.lookup_longest(&[3, 3, 9], None).is_some());
 
         // Byte-bounded eviction: max_bytes fits only one entry.
         let (kv_a, gdn_a, ba) = make_snapshot(&device, DType::F32, 2, 5.0)?;
@@ -541,12 +581,12 @@ mod tests {
             max_slots: 10,
             max_bytes: ba,
         });
-        assert!(byte_cache.insert(vec![4, 4], kv_a, gdn_a, ba));
-        assert!(byte_cache.insert(vec![5, 5], kv_b, gdn_b, bb));
+        assert!(byte_cache.insert(vec![4, 4], None, 0, kv_a, gdn_a, ba));
+        assert!(byte_cache.insert(vec![5, 5], None, 0, kv_b, gdn_b, bb));
         assert_eq!(byte_cache.len(), 1);
         assert_eq!(byte_cache.used_bytes(), bb);
-        assert!(byte_cache.lookup_longest(&[4, 4, 9]).is_none());
-        assert!(byte_cache.lookup_longest(&[5, 5, 9]).is_some());
+        assert!(byte_cache.lookup_longest(&[4, 4, 9], None).is_none());
+        assert!(byte_cache.lookup_longest(&[5, 5, 9], None).is_some());
         Ok(())
     }
 
@@ -652,15 +692,15 @@ mod tests {
             max_slots: 2,
             max_bytes: b1.saturating_add(b2),
         });
-        assert!(cache.insert(vec![7, 8], kv1, gdn1, b1));
+        assert!(cache.insert(vec![7, 8], None, 0, kv1, gdn1, b1));
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.used_bytes(), b1);
 
-        assert!(cache.insert(vec![7, 8], kv2, gdn2, b2));
+        assert!(cache.insert(vec![7, 8], None, 0, kv2, gdn2, b2));
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.used_bytes(), b2);
         let hit = cache
-            .lookup_longest(&[7, 8, 9])
+            .lookup_longest(&[7, 8, 9], None)
             .ok_or_else(|| anyhow!("expected hit after duplicate-key replacement"))?;
         let conv = hit
             .gdn
@@ -683,20 +723,60 @@ mod tests {
             max_bytes: b1.saturating_mul(4),
         });
         assert!(!zero_slots.config().is_enabled());
-        assert!(!zero_slots.insert(vec![1, 2], kv1, gdn1, b1));
+        assert!(!zero_slots.insert(vec![1, 2], None, 0, kv1, gdn1, b1));
         assert_eq!(zero_slots.len(), 0);
         assert_eq!(zero_slots.used_bytes(), 0);
-        assert!(zero_slots.lookup_longest(&[1, 2, 3]).is_none());
+        assert!(zero_slots.lookup_longest(&[1, 2, 3], None).is_none());
 
         let mut zero_bytes = GdnPrefixCache::new(GdnPrefixCacheConfig {
             max_slots: 4,
             max_bytes: 0,
         });
         assert!(!zero_bytes.config().is_enabled());
-        assert!(!zero_bytes.insert(vec![1, 2], kv2, gdn2, b2));
+        assert!(!zero_bytes.insert(vec![1, 2], None, 0, kv2, gdn2, b2));
         assert_eq!(zero_bytes.len(), 0);
         assert_eq!(zero_bytes.used_bytes(), 0);
-        assert!(zero_bytes.lookup_longest(&[1, 2, 3]).is_none());
+        assert!(zero_bytes.lookup_longest(&[1, 2, 3], None).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn media_digest_isolates_multimodal_and_text_entries() -> Result<()> {
+        let device = CpuDevice::new();
+        let (kv_mm, gdn_mm, b_mm) = make_snapshot(&device, DType::F32, 4, 1.0)?;
+        let (kv_mm2, gdn_mm2, b_mm2) = make_snapshot(&device, DType::F32, 4, 2.0)?;
+        let digest_a = [0xAA; 32];
+        let digest_b = [0xBB; 32];
+
+        let mut cache = GdnPrefixCache::new(GdnPrefixCacheConfig {
+            max_slots: 4,
+            max_bytes: b_mm.saturating_add(b_mm2).saturating_mul(2),
+        });
+        assert!(cache.insert(vec![10, 20, 30], Some(digest_a), 17, kv_mm, gdn_mm, b_mm));
+        // Same tokens with a different media digest must miss.
+        assert!(cache
+            .lookup_longest(&[10, 20, 30, 40], Some(digest_b))
+            .is_none());
+        // Text-only lookup against a multimodal entry must miss.
+        assert!(cache.lookup_longest(&[10, 20, 30, 40], None).is_none());
+        // Exact match returns stored rope_lag.
+        let hit = cache
+            .lookup_longest(&[10, 20, 30, 40], Some(digest_a))
+            .ok_or_else(|| anyhow!("expected multimodal prefix hit"))?;
+        assert_eq!(hit.media_digest, Some(digest_a));
+        assert_eq!(hit.rope_lag, 17);
+
+        // Inserting same tokens with another media digest keeps both entries.
+        assert!(cache.insert(vec![10, 20, 30], Some(digest_b), 23, kv_mm2, gdn_mm2, b_mm2));
+        assert_eq!(cache.len(), 2);
+        let hit_a = cache
+            .lookup_longest(&[10, 20, 30, 40], Some(digest_a))
+            .ok_or_else(|| anyhow!("expected digest_a hit"))?;
+        assert_eq!(hit_a.rope_lag, 17);
+        let hit_b = cache
+            .lookup_longest(&[10, 20, 30, 40], Some(digest_b))
+            .ok_or_else(|| anyhow!("expected digest_b hit"))?;
+        assert_eq!(hit_b.rope_lag, 23);
         Ok(())
     }
 }

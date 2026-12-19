@@ -216,6 +216,26 @@ pub(crate) fn embeds_byte_size<R: Runtime<DType = DType>>(value: &ImageEmbeds<R>
         .saturating_mul(value.embeds.dtype().size_in_bytes())
 }
 
+/// Compute one combined SHA-256 digest over token limits, image count, and
+/// per-image SHA-256 digests so multimodal prefix cache keys avoid re-hashing
+/// raw image buffers.
+pub(crate) fn compute_media_digest(
+    min_tokens: usize,
+    max_tokens: usize,
+    image_sha256s: &[[u8; 32]],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((min_tokens as u64).to_le_bytes());
+    hasher.update((max_tokens as u64).to_le_bytes());
+    hasher.update((image_sha256s.len() as u64).to_le_bytes());
+    for digest in image_sha256s {
+        hasher.update(digest);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(hasher.finalize().as_slice());
+    out
+}
+
 /// 64-bit FNV-1a hash of `bytes`.
 pub(crate) fn fnv1a_hash(bytes: &[u8]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -332,5 +352,17 @@ mod tests {
         assert_eq!(cache.used_bytes(), entry_bytes);
         assert!(cache.get(&k1).is_none());
         assert!(cache.get(&k2).is_some());
+    }
+
+    #[test]
+    fn media_digest_changes_on_limits_order_and_content() {
+        let a = VisionEmbedKey::new(b"img-a", 4, 64).sha256;
+        let b = VisionEmbedKey::new(b"img-b", 4, 64).sha256;
+        let base = compute_media_digest(4, 64, &[a, b]);
+        assert_eq!(base, compute_media_digest(4, 64, &[a, b]));
+        assert_ne!(base, compute_media_digest(8, 64, &[a, b]));
+        assert_ne!(base, compute_media_digest(4, 128, &[a, b]));
+        assert_ne!(base, compute_media_digest(4, 64, &[b, a]));
+        assert_ne!(base, compute_media_digest(4, 64, &[a]));
     }
 }

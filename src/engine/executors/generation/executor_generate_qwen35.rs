@@ -42,6 +42,8 @@ pub(in crate::engine) struct DecodeSetup<R: Runtime<DType = DType>> {
     pub sampler: SamplerState<R>,
     /// The prompt expanded around image rows; `None` prefills `input`.
     pub plan: Option<Qwen35PromptPlan<R>>,
+    /// Combined SHA-256 digest of attached images; `None` for text-only prompts.
+    pub media_digest: Option<[u8; 32]>,
 }
 
 impl<R: Runtime<DType = DType>> Executor<R>
@@ -284,59 +286,114 @@ where
         Ok(last.flatten())
     }
 
-    /// Restore the longest strict text-only prefix snapshot from
-    /// `self.gdn_prefix_cache` into `(kv_cache, gdn_state)`.
+    /// True when `token` is not one of the loaded vision tower's marker ids.
+    pub(in crate::engine) fn qwen35_is_text_token(&self, token: u32) -> bool {
+        self.vision_tower.as_ref().is_none_or(|tower| {
+            let m = tower.markers();
+            token != m.vision_start && token != m.image_pad && token != m.vision_end
+        })
+    }
+
+    /// True when no token in `tokens` matches the loaded vision tower's marker ids.
+    pub(in crate::engine) fn qwen35_all_text_tokens(&self, tokens: &[u32]) -> bool {
+        self.vision_tower.as_ref().is_none_or(|tower| {
+            let m = tower.markers();
+            tokens
+                .iter()
+                .all(|&t| t != m.vision_start && t != m.image_pad && t != m.vision_end)
+        })
+    }
+
+    /// Advance `kv_cache` and `gdn_state` through the first `row_count` rows of
+    /// `plan` in chunks of `inference.prefill_chunk_size`, checking `cancel`
+    /// before each chunk. Returns `Ok(false)` when cancelled.
+    pub(in crate::engine) fn qwen35_advance_plan_chunked(
+        &self,
+        plan: &Qwen35PromptPlan<R>,
+        row_count: usize,
+        kv_cache: &mut LayeredKvCache<R>,
+        gdn_state: &mut LayeredGdnState<R>,
+        cancel: PrefillCancel<'_>,
+    ) -> Result<bool> {
+        let chunk = self.config.inference.prefill_chunk_size;
+        let completed = cancel.run(0..row_count, chunk, |r| {
+            let embeds = plan.embeds.narrow(1, r.start, r.len())?.contiguous()?;
+            let positions = plan.positions.narrow(1, r.start, r.len())?.contiguous()?;
+            self.model()?
+                .advance_qwen35_embeds(&embeds, &positions, kv_cache, gdn_state)
+                .map_err(|e| {
+                    anyhow!("qwen35 image prefill of rows {r:?} failed: {e}. {IMAGE_NEXT_ACTION}")
+                })
+        })?;
+        Ok(completed.is_some())
+    }
+
+    /// Restore the longest strict prefix snapshot matching `(prompt_tokens, media_digest)`
+    /// from `self.gdn_prefix_cache` into `(kv_cache, gdn_state)`.
     ///
-    /// Drops the mutex immediately after installing the snapshot. Returns the
-    /// number of restored prefix tokens, or `0` on a miss or when disabled.
+    /// For multimodal hits (`media_digest.is_some()`), rejects any entry whose
+    /// remaining suffix contains vision marker tokens so suffix prefill stays
+    /// pure text. Returns `Some((fed_tokens, kv_rows, rope_lag))` on a hit, or
+    /// `None` on a miss or when disabled.
     pub(in crate::engine) fn restore_gdn_prefix(
         &self,
         prompt_tokens: &[u32],
+        media_digest: Option<[u8; 32]>,
         kv_cache: &mut LayeredKvCache<R>,
         gdn_state: &mut LayeredGdnState<R>,
-    ) -> Result<usize> {
+    ) -> Result<Option<(usize, usize, usize)>> {
         let Some(cache_mutex) = self.gdn_prefix_cache.as_ref() else {
-            return Ok(0);
+            return Ok(None);
         };
         if prompt_tokens.len() < 2 {
-            return Ok(0);
+            return Ok(None);
         }
         let client = R::default_client(&self.device);
         let restored = {
             let mut cache = cache_mutex
                 .lock()
                 .map_err(|_| anyhow!("gdn_prefix_cache mutex poisoned"))?;
-            let Some(entry) = cache.lookup_longest(prompt_tokens) else {
-                return Ok(0);
+            let Some(entry) = cache.lookup_longest(prompt_tokens, media_digest) else {
+                return Ok(None);
             };
             let prefix_len = entry.tokens.len();
+            if media_digest.is_some() && !self.qwen35_all_text_tokens(&prompt_tokens[prefix_len..])
+            {
+                return Ok(None);
+            }
+            let kv_rows = entry.kv.seq_len();
+            let rope_lag = entry.rope_lag;
             kv_cache
                 .install_lane(&entry.kv, 0, &client)
                 .map_err(|e| anyhow!("restoring cached KV prefix into qwen35 cache: {e}"))?;
             gdn_state
                 .install_lane(&client, 0, &entry.gdn)
                 .map_err(|e| anyhow!("restoring cached GDN prefix into qwen35 state: {e}"))?;
-            prefix_len
+            (prefix_len, kv_rows, rope_lag)
         };
-        Ok(restored)
+        Ok(Some(restored))
     }
 
-    /// Snapshot batch-1 `(kv_cache, gdn_state)` at exact text-only
-    /// `prompt_tokens` into `self.gdn_prefix_cache`.
+    /// Snapshot batch-1 `(kv_cache, gdn_state)` at exact `(prompt_tokens, media_digest)`
+    /// into `self.gdn_prefix_cache`.
     ///
-    /// Skips when disabled, `prompt_tokens.len() <= 1`, or the snapshot
+    /// Uses `kv_cache.seq_len()` as the KV prefix row count so multimodal
+    /// expanded image rows are captured faithfully. Skips when disabled,
+    /// `prompt_tokens.len() <= 1`, `kv_cache.seq_len() == 0`, or the snapshot
     /// exceeds the configured byte budget.
     pub(in crate::engine) fn store_gdn_prefix(
         &self,
         prompt_tokens: &[u32],
+        media_digest: Option<[u8; 32]>,
+        rope_lag: usize,
         kv_cache: &LayeredKvCache<R>,
         gdn_state: &LayeredGdnState<R>,
     ) -> Result<bool> {
         let Some(cache_mutex) = self.gdn_prefix_cache.as_ref() else {
             return Ok(false);
         };
-        let prefix_len = prompt_tokens.len();
-        if prefix_len <= 1 || prefix_len > kv_cache.seq_len() {
+        let kv_rows = kv_cache.seq_len();
+        if prompt_tokens.len() <= 1 || kv_rows == 0 {
             return Ok(false);
         }
         let max_bytes = {
@@ -349,7 +406,7 @@ where
             cache.config().max_bytes
         };
         let bytes =
-            crate::engine::lanes::gdn_prefix_cache::snapshot_bytes(kv_cache, gdn_state, prefix_len);
+            crate::engine::lanes::gdn_prefix_cache::snapshot_bytes(kv_cache, gdn_state, kv_rows);
         if bytes > max_bytes {
             return Ok(false);
         }
@@ -359,14 +416,21 @@ where
             .ok_or_else(|| anyhow!("qwen35 model missing GDN config for prefix snapshot"))?;
         let client = R::default_client(&self.device);
         let kv_snap =
-            crate::engine::lanes::gdn_prefix_cache::clone_kv_prefix(&client, kv_cache, prefix_len)?;
+            crate::engine::lanes::gdn_prefix_cache::clone_kv_prefix(&client, kv_cache, kv_rows)?;
         let gdn_snap = crate::engine::lanes::gdn_prefix_cache::clone_gdn_state(
             &client, gdn_state, gdn_config,
         )?;
         let mut cache = cache_mutex
             .lock()
             .map_err(|_| anyhow!("gdn_prefix_cache mutex poisoned"))?;
-        Ok(cache.insert(prompt_tokens.to_vec(), kv_snap, gdn_snap, bytes))
+        Ok(cache.insert(
+            prompt_tokens.to_vec(),
+            media_digest,
+            rope_lag,
+            kv_snap,
+            gdn_snap,
+            bytes,
+        ))
     }
 
     /// Rope position of the first decode token after a prefill: the plan's
@@ -399,6 +463,7 @@ where
                 max_tokens,
                 mut sampler,
                 plan,
+                media_digest,
             } = setup;
 
             let prompt_rows = plan.as_ref().map_or(prompt_tokens.len(), Qwen35PromptPlan::seq_len);
@@ -409,46 +474,145 @@ where
             tracing::info!(phase = "prefill_start", backend = "qwen35", prompt_tokens = prompt_tokens.len(), prompt_rows = prompt_rows);
             let t0 = std::time::Instant::now();
             let n = prompt_tokens.len();
-            let fed = if plan.is_none() {
-                self.restore_gdn_prefix(prompt_tokens, &mut kv_cache, &mut gdn_state)?
-            } else {
-                0
-            };
-            let mut logits = if plan.is_none() && n > 1 && self.gdn_prefix_cache.is_some() {
-                if fed < n - 1 {
-                    let prefix_input = self.create_input_tensor(&prompt_tokens[fed..n - 1])?;
+            let can_split = n > 1
+                && self.gdn_prefix_cache.is_some()
+                && (plan.is_none() || self.qwen35_is_text_token(prompt_tokens[n - 1]));
+            let hit = self.restore_gdn_prefix(
+                prompt_tokens,
+                media_digest,
+                &mut kv_cache,
+                &mut gdn_state,
+            )?;
+            let (mut logits, rope_lag) = if let Some((fed, kv_rows, cached_lag)) = hit {
+                let start_rope = kv_rows.saturating_sub(cached_lag);
+                let out = if can_split {
+                    if fed < n - 1 {
+                        let prefix_input = self.create_input_tensor(&prompt_tokens[fed..n - 1])?;
+                        if self
+                            .qwen35_prefill_chunked(
+                                &prefix_input,
+                                None,
+                                &mut kv_cache,
+                                &mut gdn_state,
+                                start_rope,
+                                cancel,
+                            )?
+                            .is_none()
+                        {
+                            return;
+                        }
+                        if let Err(e) = self.store_gdn_prefix(
+                            &prompt_tokens[..n - 1],
+                            media_digest,
+                            cached_lag,
+                            &kv_cache,
+                            &gdn_state,
+                        ) {
+                            tracing::warn!("qwen35 GDN prefix cache insert skipped: {e}");
+                        }
+                    }
+                    let last_input = self.create_input_tensor(&prompt_tokens[n - 1..])?;
+                    let last_rope = kv_cache.seq_len().saturating_sub(cached_lag);
+                    let Some(logits) = self.qwen35_prefill_chunked(
+                        &last_input,
+                        None,
+                        &mut kv_cache,
+                        &mut gdn_state,
+                        last_rope,
+                        cancel,
+                    )?
+                    else {
+                        return;
+                    };
+                    logits
+                } else {
+                    let suffix_input = self.create_input_tensor(&prompt_tokens[fed..])?;
+                    let Some(logits) = self.qwen35_prefill_chunked(
+                        &suffix_input,
+                        None,
+                        &mut kv_cache,
+                        &mut gdn_state,
+                        start_rope,
+                        cancel,
+                    )?
+                    else {
+                        return;
+                    };
+                    logits
+                };
+                (out, cached_lag)
+            } else if can_split {
+                if let Some(ref p) = plan {
+                    let rows = p.seq_len();
+                    let prefix_rows = rows.saturating_sub(1);
+                    let lag = rows.saturating_sub(p.next_rope_pos());
+                    if prefix_rows > 0
+                        && !self.qwen35_advance_plan_chunked(
+                            p,
+                            prefix_rows,
+                            &mut kv_cache,
+                            &mut gdn_state,
+                            cancel,
+                        )?
+                    {
+                        return;
+                    }
+                    if let Err(e) = self.store_gdn_prefix(
+                        &prompt_tokens[..n - 1],
+                        media_digest,
+                        lag,
+                        &kv_cache,
+                        &gdn_state,
+                    ) {
+                        tracing::warn!("qwen35 GDN prefix cache insert skipped: {e}");
+                    }
+                    let last_input = self.create_input_tensor(&prompt_tokens[n - 1..])?;
+                    let last_rope = kv_cache.seq_len().saturating_sub(lag);
+                    let logits = self.qwen35_prefill_at(
+                        &last_input,
+                        last_rope,
+                        &mut kv_cache,
+                        &mut gdn_state,
+                    )?;
+                    (logits, lag)
+                } else {
+                    let prefix_input = self.create_input_tensor(&prompt_tokens[..n - 1])?;
                     if self
                         .qwen35_prefill_chunked(
                             &prefix_input,
                             None,
                             &mut kv_cache,
                             &mut gdn_state,
-                            fed,
+                            0,
                             cancel,
                         )?
                         .is_none()
                     {
                         return;
                     }
-                    if let Err(e) =
-                        self.store_gdn_prefix(&prompt_tokens[..n - 1], &kv_cache, &gdn_state)
-                    {
+                    if let Err(e) = self.store_gdn_prefix(
+                        &prompt_tokens[..n - 1],
+                        None,
+                        0,
+                        &kv_cache,
+                        &gdn_state,
+                    ) {
                         tracing::warn!("qwen35 GDN prefix cache insert skipped: {e}");
                     }
+                    let last_input = self.create_input_tensor(&prompt_tokens[n - 1..])?;
+                    let Some(logits) = self.qwen35_prefill_chunked(
+                        &last_input,
+                        None,
+                        &mut kv_cache,
+                        &mut gdn_state,
+                        n - 1,
+                        cancel,
+                    )?
+                    else {
+                        return;
+                    };
+                    (logits, 0)
                 }
-                let last_input = self.create_input_tensor(&prompt_tokens[n - 1..])?;
-                let Some(logits) = self.qwen35_prefill_chunked(
-                    &last_input,
-                    None,
-                    &mut kv_cache,
-                    &mut gdn_state,
-                    n - 1,
-                    cancel,
-                )?
-                else {
-                    return;
-                };
-                logits
             } else {
                 let Some(logits) = self.qwen35_prefill_chunked(
                     &input,
@@ -461,9 +625,11 @@ where
                 else {
                     return;
                 };
-                logits
+                let lag = kv_cache
+                    .seq_len()
+                    .saturating_sub(Self::qwen35_first_rope_pos(plan.as_ref(), &kv_cache));
+                (logits, lag)
             };
-            let rope_lag = kv_cache.seq_len() - Self::qwen35_first_rope_pos(plan.as_ref(), &kv_cache);
             drop(plan);
             tracing::info!("Prefill: {:?} (seq_len={}, kv={})", t0.elapsed(), prompt_rows, kv_cache.seq_len());
             tracing::info!(phase = "prefill_end", backend = "qwen35");

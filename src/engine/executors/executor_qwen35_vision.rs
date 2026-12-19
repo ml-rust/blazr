@@ -41,7 +41,8 @@ where
         + boostr::inference::speculative::SpeculativeClient<R>,
 {
     /// Encode `images` and expand `prompt_tokens` (one `<|image_pad|>` per
-    /// image, in order) into a prefill plan at rope position 0.
+    /// image, in order) into a prefill plan at rope position 0, returning the
+    /// combined SHA-256 media digest for prefix caching.
     ///
     /// The layout is checked before the tower runs: a marker mismatch or a
     /// plan longer than the context window is refused without encoding.
@@ -55,7 +56,7 @@ where
         &self,
         prompt_tokens: &[u32],
         images: &[Vec<u8>],
-    ) -> Result<Qwen35PromptPlan<R>> {
+    ) -> Result<(Qwen35PromptPlan<R>, [u8; 32])> {
         let tower = self
             .vision_tower
             .as_ref()
@@ -82,9 +83,10 @@ where
             ));
         }
         let client = R::default_client(&self.device);
-        let embeds = tower.encode_cached(&client, images, &prepared)?;
-        Qwen35PromptPlan::build(&client, model, prompt_tokens, &embeds, &markers, 0)
-            .map_err(|e| anyhow!("image prompt plan: {e}"))
+        let (embeds, media_digest) = tower.encode_cached(&client, images, &prepared)?;
+        let plan = Qwen35PromptPlan::build(&client, model, prompt_tokens, &embeds, &markers, 0)
+            .map_err(|e| anyhow!("image prompt plan: {e}"))?;
+        Ok((plan, media_digest))
     }
 
     /// Generate from prompt ids that hold one `<|image_pad|>` per entry of
@@ -125,7 +127,7 @@ where
                 yield Err(anyhow!("image prompt has no ids: the markers alone are missing"));
                 return;
             }
-            let plan = self.qwen35_image_plan(prompt_tokens, images)?;
+            let (plan, media_digest) = self.qwen35_image_plan(prompt_tokens, images)?;
             let max_seq_len = self.config.max_seq_len();
             let max_tokens =
                 crate::engine::token_budget(gen_config.max_tokens, max_seq_len, plan.seq_len());
@@ -136,6 +138,7 @@ where
                 max_tokens,
                 sampler,
                 plan: Some(plan),
+                media_digest: Some(media_digest),
             };
             let inner = self.generate_qwen35(prompt_tokens, gen_config, setup, cancel);
             for await item in inner {

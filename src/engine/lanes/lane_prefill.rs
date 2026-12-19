@@ -215,7 +215,7 @@ impl Qwen35LaneSession {
         let client = LaneDecodeSession::client(exec.device());
         let kv_snap = clone_kv_prefix(&client, kv, prefix_len)?;
         let gdn_snap = clone_gdn_state(&client, gdn, gdn_config)?;
-        Ok(cache.insert(prefix_tokens.to_vec(), kv_snap, gdn_snap, bytes))
+        Ok(cache.insert(prefix_tokens.to_vec(), None, 0, kv_snap, gdn_snap, bytes))
     }
 
     /// Restore the longest strict text-only prefix snapshot into `(kv, gdn)`.
@@ -231,7 +231,7 @@ impl Qwen35LaneSession {
         let Some(cache) = self.prefix_cache.as_mut() else {
             return Ok(0);
         };
-        let Some(entry) = cache.lookup_longest(prompt_tokens) else {
+        let Some(entry) = cache.lookup_longest(prompt_tokens, None) else {
             return Ok(0);
         };
         let client = LaneDecodeSession::client(exec.device());

@@ -117,6 +117,7 @@ where
                     max_tokens,
                     sampler,
                     plan: None,
+                    media_digest: None,
                 };
                 let inner = self.generate_qwen35(prompt_tokens, gen_config, setup, cancel);
                 for await item in inner {

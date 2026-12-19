@@ -82,7 +82,7 @@ where
             ));
         }
         let client = R::default_client(&self.device);
-        let embeds = tower.encode(&client, &prepared)?;
+        let embeds = tower.encode_cached(&client, images, &prepared)?;
         Qwen35PromptPlan::build(&client, model, prompt_tokens, &embeds, &markers, 0)
             .map_err(|e| anyhow!("image prompt plan: {e}"))
     }

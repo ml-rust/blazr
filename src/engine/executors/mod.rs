@@ -17,6 +17,7 @@ pub mod pooling;
 pub(super) mod sampler;
 pub(super) mod types;
 pub(super) mod unsupported;
+pub mod vision_embed_cache;
 pub mod vision_tower;
 pub(super) mod warmup;
 

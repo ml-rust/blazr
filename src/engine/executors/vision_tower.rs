@@ -15,6 +15,10 @@ use boostr::model::ModelClient;
 use boostr::{DType, Runtime};
 use splintr::AnyTokenizer;
 
+use super::vision_embed_cache::{
+    clone_image_embeds, VisionEmbedCache, VisionEmbedCacheConfig, VisionEmbedKey,
+};
+
 /// Text of the marker before an image's rows.
 pub const VISION_START: &str = "<|vision_start|>";
 /// Text of the marker after an image's rows.
@@ -38,11 +42,12 @@ pub struct ImageTokenLimits {
     pub max_tokens: Option<usize>,
 }
 
-/// A loaded Qwen3-VL tower with its marker ids.
+/// A loaded Qwen3-VL tower with its marker ids and bounded embedding cache.
 pub struct VisionTower<R: Runtime<DType = DType>> {
     tower: Qwen3VlVision<R>,
     config: Qwen3VlVisionConfig,
     markers: VisionMarkers,
+    embed_cache: std::sync::Mutex<VisionEmbedCache<R>>,
 }
 
 impl<R: Runtime<DType = DType>> VisionTower<R>
@@ -83,6 +88,9 @@ where
             tower,
             config,
             markers,
+            embed_cache: std::sync::Mutex::new(VisionEmbedCache::new(
+                VisionEmbedCacheConfig::default(),
+            )),
         })
     }
 
@@ -132,6 +140,64 @@ where
                 })
             })
             .collect()
+    }
+
+    /// Encode preprocessed images using the bounded LRU embedding cache.
+    ///
+    /// `raw_images[i]` corresponds to `images[i]`. Lookups key on raw image
+    /// bytes and active token limits. The cache mutex is never held across the
+    /// vision-tower forward pass.
+    pub fn encode_cached<C>(
+        &self,
+        client: &C,
+        raw_images: &[Vec<u8>],
+        images: &[PreprocessedImage],
+    ) -> Result<Vec<ImageEmbeds<R>>>
+    where
+        C: ModelClient<R>,
+    {
+        if raw_images.len() != images.len() {
+            return Err(anyhow!(
+                "image count mismatch: {} raw images vs {} preprocessed images",
+                raw_images.len(),
+                images.len()
+            ));
+        }
+        let min_tokens = self.config.image_min_tokens;
+        let max_tokens = self.config.image_max_tokens;
+        let mut out = Vec::with_capacity(images.len());
+        for (index, (raw, image)) in raw_images.iter().zip(images.iter()).enumerate() {
+            let key = VisionEmbedKey::new(raw, min_tokens, max_tokens);
+            let cached = {
+                let mut cache = self
+                    .embed_cache
+                    .lock()
+                    .map_err(|_| anyhow!("vision embed cache mutex poisoned"))?;
+                cache.get(&key)
+            };
+            if let Some(hit) = cached {
+                out.push(hit);
+                continue;
+            }
+            let embeds = self
+                .tower
+                .encode_image(client, image)
+                .map_err(|e| anyhow!("image {index} failed to encode: {e}"))?;
+            let entry = ImageEmbeds {
+                embeds,
+                grid: grid_of(image),
+            };
+            let to_store = clone_image_embeds(&entry);
+            {
+                let mut cache = self
+                    .embed_cache
+                    .lock()
+                    .map_err(|_| anyhow!("vision embed cache mutex poisoned"))?;
+                cache.insert(key, to_store);
+            }
+            out.push(entry);
+        }
+        Ok(out)
     }
 
     /// Check that each marker id appears exactly `n_images` times in `ids`:

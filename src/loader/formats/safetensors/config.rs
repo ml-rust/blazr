@@ -386,4 +386,36 @@ mod config_tests {
         assert_eq!(rs.low_freq_factor, Some(1.0));
         assert_eq!(rs.high_freq_factor, Some(4.0));
     }
+
+    #[test]
+    fn qwen3_vl_config_json_flows_through_hf_loader_with_rope_sections() {
+        let json = r#"{
+            "architectures": ["Qwen3VLForConditionalGeneration"],
+            "model_type": "qwen3_vl",
+            "tie_word_embeddings": false,
+            "rope_scaling": {
+                "rope_type": "default",
+                "mrope_interleaved": true,
+                "mrope_section": [24, 20, 20]
+            },
+            "text_config": {
+                "model_type": "qwen3_vl_text",
+                "vocab_size": 151936,
+                "hidden_size": 2560,
+                "intermediate_size": 9728,
+                "num_hidden_layers": 36,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "max_position_embeddings": 262144,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 5000000.0
+            }
+        }"#;
+        let cfg = config_from_text(Some(json), || unreachable!("must not detect"), DType::F32)
+            .expect("qwen3_vl config");
+        assert_eq!(cfg.model.model_type, "qwen3_vl");
+        let attn = cfg.model.attention.as_ref().expect("attention config");
+        assert_eq!(attn.rope_sections, Some([24, 20, 20, 0]));
+    }
 }

@@ -27,6 +27,7 @@ pub(crate) const SUPPORTED_GGUF_ARCHS: &[&str] = &[
     "gemma2",
     "starcoder2",
     "qwen35",
+    "qwen3vl",
 ];
 
 /// Create BlazrConfig from GGUF metadata.
@@ -104,6 +105,7 @@ pub(crate) fn config_from_gguf_metadata(gguf: &mut Gguf) -> Result<BlazrConfig> 
         "phi3" => "phi3",
         "gemma" | "gemma2" => arch,
         "starcoder2" => "starcoder2",
+        "qwen3vl" => "qwen3_vl",
         other => {
             return Err(anyhow!(
                 "Unsupported GGUF architecture '{}'. Supported: {}",
@@ -160,6 +162,8 @@ pub(crate) fn config_from_gguf_metadata(gguf: &mut Gguf) -> Result<BlazrConfig> 
                 .get_u32(&format!("{arch}.attention.use_alibi"))
                 .is_some_and(|v| v != 0);
 
+        let rope_sections = rope_sections_from_metadata(metadata, arch)?;
+
         Some(AttentionConfig {
             num_heads,
             num_kv_heads,
@@ -171,7 +175,7 @@ pub(crate) fn config_from_gguf_metadata(gguf: &mut Gguf) -> Result<BlazrConfig> 
             d_rope,
             sliding_window: None,
             use_alibi,
-            rope_sections: None,
+            rope_sections,
         })
     };
 
@@ -268,6 +272,35 @@ pub(crate) fn config_from_gguf_metadata(gguf: &mut Gguf) -> Result<BlazrConfig> 
     };
 
     Ok(BlazrConfig::from_universal_with_dtype(model_config, "f32"))
+}
+
+/// Read `{arch}.rope.dimension_sections` (I32/U32 integer array) and 0-pad to
+/// four entries for `AttentionConfig::rope_sections`.
+fn rope_sections_from_metadata(
+    metadata: &boostr::format::GgufMetadata,
+    arch: &str,
+) -> Result<Option<[usize; 4]>> {
+    let key = format!("{arch}.rope.dimension_sections");
+    let Some(raw) = metadata.get_i64_array(&key) else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() > 4 {
+        return Err(anyhow!(
+            "{key} has {} entries; expected at most 4",
+            raw.len()
+        ));
+    }
+    let mut out = [0usize; 4];
+    for (i, &v) in raw.iter().enumerate() {
+        out[i] = usize::try_from(v).map_err(|_| anyhow!("{key}[{i}] = {v} is negative"))?;
+    }
+    if out.iter().all(|&v| v == 0) {
+        return Err(anyhow!("{key} must contain at least one non-zero section"));
+    }
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -421,5 +454,23 @@ mod tests {
         let config = config_from_gguf_metadata(&mut open(&pairs)).expect("llama config");
         assert_eq!(config.model.model_type, "llama");
         assert_eq!(config.model.num_layers, 2);
+    }
+
+    #[test]
+    fn qwen3vl_header_maps_model_type_and_rope_sections() {
+        let sections: &[i32] = &[24, 20, 20];
+        let pairs = [
+            ("general.architecture", Kv::Str("qwen3vl")),
+            ("qwen3vl.embedding_length", Kv::U32(2560)),
+            ("qwen3vl.block_count", Kv::U32(36)),
+            ("qwen3vl.attention.head_count", Kv::U32(32)),
+            ("qwen3vl.attention.head_count_kv", Kv::U32(8)),
+            ("qwen3vl.attention.key_length", Kv::U32(128)),
+            ("qwen3vl.rope.dimension_sections", Kv::I32Array(sections)),
+        ];
+        let config = config_from_gguf_metadata(&mut open(&pairs)).expect("qwen3vl config");
+        assert_eq!(config.model.model_type, "qwen3_vl");
+        let attn = config.model.attention.as_ref().expect("attention config");
+        assert_eq!(attn.rope_sections, Some([24, 20, 20, 0]));
     }
 }

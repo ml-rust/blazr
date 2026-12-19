@@ -451,4 +451,44 @@ mod tests {
             Err(anyhow!("the probe takes no request"))
         }
     }
+
+    #[tokio::test]
+    async fn max_loaded_two_keeps_two_models_and_evicts_lru() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir(dir.path().join(name)).expect("mkdir");
+        }
+        let scheduler = Scheduler::<CpuRuntime>::new(dir.path().to_path_buf(), CpuDevice::new())
+            .with_max_loaded(2);
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        let a = scheduler
+            .load_base("a", slow_load(&runs))
+            .await
+            .expect("load a");
+        let _b = scheduler
+            .load_base("b", slow_load(&runs))
+            .await
+            .expect("load b");
+        assert!(scheduler.is_loaded("a").await);
+        assert!(scheduler.is_loaded("b").await);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        // Touching "a" makes "b" the least recently used.
+        let a_hit = scheduler
+            .load_base("a", slow_load(&runs))
+            .await
+            .expect("cache hit a");
+        assert!(Arc::ptr_eq(&a, &a_hit));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        let _c = scheduler
+            .load_base("c", slow_load(&runs))
+            .await
+            .expect("load c");
+        assert!(scheduler.is_loaded("a").await);
+        assert!(!scheduler.is_loaded("b").await);
+        assert!(scheduler.is_loaded("c").await);
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
 }

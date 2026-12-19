@@ -43,6 +43,7 @@ pub async fn serve(
         num_ctx,
         tensor_parallel_size,
         data_parallel,
+        max_loaded,
         server: server_config,
         reasoning_format_flag,
         api_key,
@@ -94,6 +95,7 @@ pub async fn serve(
         vision,
         dtype,
         decision,
+        max_loaded,
     };
     let scheduler = Arc::new(scheduler_settings.build(device.clone()));
     // The SLO checks and the batch policy start before any batching engine.

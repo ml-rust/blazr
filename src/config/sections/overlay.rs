@@ -45,18 +45,25 @@ impl InferenceOverlay {
         self.values.keys().map(String::as_str)
     }
 
+    fn usize_value(&self, key: &str) -> Option<usize> {
+        self.value(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+    }
+
     /// `tensor_parallel_size`, when the user file sets it.
     pub fn tensor_parallel_size(&self) -> Option<usize> {
-        self.value("tensor_parallel_size")
-            .and_then(Value::as_u64)
-            .and_then(|size| usize::try_from(size).ok())
+        self.usize_value("tensor_parallel_size")
     }
 
     /// `data_parallel`, when the user file sets it.
     pub fn data_parallel(&self) -> Option<usize> {
-        self.value("data_parallel")
-            .and_then(Value::as_u64)
-            .and_then(|replicas| usize::try_from(replicas).ok())
+        self.usize_value("data_parallel")
+    }
+
+    /// `max_loaded`, when the user file sets it.
+    pub fn max_loaded(&self) -> Option<usize> {
+        self.usize_value("max_loaded")
     }
 
     /// `dtype`, when the user file sets it. The file parse checks the
@@ -187,5 +194,15 @@ mod tests {
             overlay(section, &["data_parallel"]).data_parallel(),
             Some(3)
         );
+    }
+
+    #[test]
+    fn reads_max_loaded_only_when_set() {
+        let section = InferenceConfig {
+            max_loaded: 2,
+            ..Default::default()
+        };
+        assert_eq!(overlay(section.clone(), &[]).max_loaded(), None);
+        assert_eq!(overlay(section, &["max_loaded"]).max_loaded(), Some(2));
     }
 }

@@ -29,6 +29,8 @@ pub struct SchedulerSettings {
     pub dtype: Option<DtypeRequest>,
     /// `--decision-*`, then `inference.decision`, for every decision model.
     pub decision: DecisionConfig,
+    /// `--max-loaded`, then `inference.max_loaded`, then 1.
+    pub max_loaded: usize,
 }
 
 impl SchedulerSettings {
@@ -43,6 +45,7 @@ impl SchedulerSettings {
             .with_vision(self.vision.clone())
             .with_dtype(self.dtype)
             .with_decision(self.decision.clone())
+            .with_max_loaded(self.max_loaded)
     }
 }
 
@@ -214,6 +217,7 @@ mod tests {
             vision: VisionOverrides::default(),
             dtype: None,
             decision: DecisionConfig::default(),
+            max_loaded: 1,
         }
     }
 

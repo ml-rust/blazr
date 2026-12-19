@@ -24,6 +24,7 @@ pub struct ServeFlags {
     pub reasoning_format: Option<ReasoningFormat>,
     pub voice_dir: Option<PathBuf>,
     pub data_parallel: Option<usize>,
+    pub max_loaded: Option<usize>,
     pub dtype: Option<boostr::DType>,
     pub decision: DecisionFlags,
 }
@@ -44,6 +45,8 @@ pub struct ServeSettings {
     pub tensor_parallel_size: Option<usize>,
     /// `--data-parallel`, then `inference.data_parallel`, then 1.
     pub data_parallel: usize,
+    /// `--max-loaded`, then `inference.max_loaded`, then 1.
+    pub max_loaded: usize,
     /// The `server` section with each given flag written over it.
     pub server: ServerConfig,
     /// `--reasoning-format`, kept apart so a reload of the file never
@@ -85,6 +88,8 @@ pub fn resolve_serve(
     let tensor_parallel_size = resolve_tp_size(env, file);
     let data_parallel = pick(flags.data_parallel, None, file.inference.data_parallel(), 1);
     check_data_parallel(data_parallel, tensor_parallel_size, model.is_some())?;
+    let max_loaded = pick(flags.max_loaded, None, file.inference.max_loaded(), 1);
+    check_max_loaded(max_loaded)?;
     let decision = resolve_decision(flags.decision, file, model.clone())?;
 
     Ok(ServeSettings {
@@ -94,6 +99,7 @@ pub fn resolve_serve(
         num_ctx: resolve_num_ctx(None, file),
         tensor_parallel_size,
         data_parallel,
+        max_loaded,
         server,
         reasoning_format_flag: flags.reasoning_format,
         api_key: flags.api_key.or_else(|| env.api_key.clone()),
@@ -142,6 +148,21 @@ pub fn check_data_parallel(
                  --model or set default_model, or set inference.data_parallel to 1"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Check that `max_loaded` allows at least one resident model.
+///
+/// # Errors
+///
+/// An error when `max_loaded` is 0.
+pub fn check_max_loaded(max_loaded: usize) -> Result<(), String> {
+    if max_loaded == 0 {
+        return Err(
+            "inference.max_loaded is 0. Set 1 or more, in the file or with --max-loaded"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -379,5 +400,37 @@ server:
 
         let s = resolve_serve(ServeFlags::default(), &env, &file("")).unwrap();
         assert!(s.dtype.is_none());
+    }
+
+    #[test]
+    fn max_loaded_flag_then_file_then_one() {
+        let from_file = file("inference:\n  max_loaded: 3\n");
+        let env = EnvVars::default();
+        let flags = ServeFlags {
+            max_loaded: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_serve(flags, &env, &from_file).unwrap().max_loaded,
+            2
+        );
+        let s = resolve_serve(ServeFlags::default(), &env, &from_file).unwrap();
+        assert_eq!(s.max_loaded, 3);
+        let s = resolve_serve(ServeFlags::default(), &env, &file("")).unwrap();
+        assert_eq!(s.max_loaded, 1);
+    }
+
+    #[test]
+    fn max_loaded_zero_is_an_error() {
+        let flags = ServeFlags {
+            max_loaded: Some(0),
+            ..Default::default()
+        };
+        let err = resolve_serve(flags, &EnvVars::default(), &file("")).unwrap_err();
+        assert!(err.contains("max_loaded is 0"), "{err}");
+
+        let zero = file("inference:\n  max_loaded: 0\n");
+        let err = resolve_serve(ServeFlags::default(), &EnvVars::default(), &zero).unwrap_err();
+        assert!(err.contains("max_loaded is 0"), "{err}");
     }
 }

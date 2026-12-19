@@ -38,7 +38,7 @@ pub struct InferenceConfig {
     ///
     /// When enabled, reuses KV cache blocks for repeated prompt prefixes across requests.
     /// Requires `paged_attention = true`. Uses boostr's PrefixCache with FNV block hashing.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub prefix_cache: bool,
 
     /// Maximum number of cached prefix blocks to retain.
@@ -130,6 +130,14 @@ pub struct InferenceConfig {
     /// System One decision models: detection, batching and limits.
     #[serde(default)]
     pub decision: super::decision::DecisionConfig,
+    /// Maximum number of base models kept resident by `blazr serve`.
+    ///
+    /// When a request loads another model beyond this limit, the scheduler evicts
+    /// the least-recently-used base model and its LoRA variants. `--max-loaded`
+    /// overrides it. Only the user config file sets it.
+    #[serde(default = "default_one")]
+    pub max_loaded: usize,
+
     /// `blazr serve`: the start model's LoRA adapters, `<dir>[=<name>]`. `--lora` replaces it.
     #[serde(default)]
     pub lora: Vec<String>,
@@ -167,6 +175,10 @@ fn default_one() -> usize {
     1
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Default for InferenceConfig {
     fn default() -> Self {
         Self {
@@ -175,7 +187,7 @@ impl Default for InferenceConfig {
             max_batch_size: default_max_batch_size(),
             paged_attention: false,
             block_size: default_block_size(),
-            prefix_cache: false,
+            prefix_cache: default_true(),
             max_cached_blocks: default_max_cached_blocks(),
             gpu_prefix_cache: false,
             gpu_prefix_cache_ram_tier: default_ram_tier_capacity(),
@@ -190,6 +202,7 @@ impl Default for InferenceConfig {
             image_min_tokens: None,
             image_max_tokens: None,
             decision: Default::default(),
+            max_loaded: default_one(),
             lora: Vec::new(),
         }
     }

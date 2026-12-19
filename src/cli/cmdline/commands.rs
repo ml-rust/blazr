@@ -70,6 +70,13 @@ pub enum Commands {
         #[arg(long, value_name = "N")]
         data_parallel: Option<usize>,
 
+        /// Maximum number of base models kept resident at once. When a request
+        /// loads another model beyond this limit, the least-recently-used base
+        /// model and its LoRA variants are evicted.
+        /// [default: inference.max_loaded, else 1]
+        #[arg(long, value_name = "N")]
+        max_loaded: Option<usize>,
+
         /// API key for authentication [default: $BLAZR_API_KEY]
         #[arg(long, value_parser = super::args::parse_api_key)]
         api_key: Option<String>,
@@ -387,4 +394,25 @@ pub enum Commands {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn serve_parses_max_loaded_flag() {
+        let cli = Cli::try_parse_from(["blazr", "serve", "--max-loaded", "3"]).unwrap();
+        match cli.command {
+            Commands::Serve { max_loaded, .. } => assert_eq!(max_loaded, Some(3)),
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let cli = Cli::try_parse_from(["blazr", "serve"]).unwrap();
+        match cli.command {
+            Commands::Serve { max_loaded, .. } => assert_eq!(max_loaded, None),
+            _ => panic!("expected Commands::Serve"),
+        }
+    }
 }

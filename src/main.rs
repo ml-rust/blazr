@@ -121,6 +121,7 @@ async fn run() -> Result<()> {
             port,
             host,
             data_parallel,
+            max_loaded,
             api_key,
             api_key_file,
             tls_cert,
@@ -158,6 +159,7 @@ async fn run() -> Result<()> {
                 reasoning_format,
                 voice_dir,
                 data_parallel,
+                max_loaded,
                 dtype: dtype.dtype,
                 decision: decision.into_flags(),
             };

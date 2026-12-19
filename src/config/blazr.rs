@@ -399,4 +399,30 @@ inference:
         );
         assert_eq!(config2.dtype(), "f16");
     }
+
+    #[test]
+    fn test_config_max_loaded_and_prefix_cache_defaults() {
+        let yaml = r#"
+model_type: llama
+vocab_size: 128
+hidden_size: 64
+num_layers: 2
+max_seq_len: 512
+"#;
+        let config: BlazrConfig = serde_saphyr::from_str(yaml).unwrap();
+        assert_eq!(config.inference.max_loaded, 1);
+        assert!(config.inference.prefix_cache);
+
+        let json = r#"{
+            "model_type": "llama",
+            "vocab_size": 128,
+            "hidden_size": 64,
+            "num_layers": 2,
+            "max_seq_len": 512,
+            "inference": { "max_loaded": 3, "prefix_cache": false }
+        }"#;
+        let config: BlazrConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.inference.max_loaded, 3);
+        assert!(!config.inference.prefix_cache);
+    }
 }

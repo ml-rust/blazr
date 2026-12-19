@@ -10,6 +10,7 @@ pub mod executor_load;
 pub(super) mod executor_multimodal;
 pub(super) mod executor_pools;
 pub(super) mod executor_qwen35_vision;
+pub(super) mod executor_qwen3vl_vision;
 pub(super) mod finish_reason;
 pub(super) mod generation;
 pub(super) mod paged_pool;

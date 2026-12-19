@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use sha2::{Digest, Sha256};
 
 use boostr::model::qwen35::ImageEmbeds;
-use boostr::{DType, Runtime};
+use boostr::{DType, Runtime, Tensor};
 
 /// Default maximum number of cached image embeddings per vision tower.
 pub const DEFAULT_VISION_CACHE_MAX_ENTRIES: usize = 16;
@@ -81,6 +81,7 @@ impl VisionEmbedKey {
 
 struct CacheEntry<R: Runtime<DType = DType>> {
     value: ImageEmbeds<R>,
+    deepstack: Vec<Tensor<R>>,
     bytes: usize,
     last_used: u64,
 }
@@ -132,6 +133,15 @@ impl<R: Runtime<DType = DType>> VisionEmbedCache<R> {
 
     /// Look up `key`, refreshing its LRU tick on a hit.
     pub fn get(&mut self, key: &VisionEmbedKey) -> Option<ImageEmbeds<R>> {
+        self.get_with_deepstack(key).map(|(value, _)| value)
+    }
+
+    /// Look up `key` together with cached DeepStack features, refreshing its
+    /// LRU tick on a hit.
+    pub fn get_with_deepstack(
+        &mut self,
+        key: &VisionEmbedKey,
+    ) -> Option<(ImageEmbeds<R>, Vec<Tensor<R>>)> {
         if !self.config.is_enabled() {
             return None;
         }
@@ -139,18 +149,34 @@ impl<R: Runtime<DType = DType>> VisionEmbedCache<R> {
         let tick = self.clock;
         let entry = self.entries.get_mut(key)?;
         entry.last_used = tick;
-        Some(clone_image_embeds(&entry.value))
+        Some((
+            clone_image_embeds(&entry.value),
+            clone_deepstack(&entry.deepstack),
+        ))
     }
 
-    /// Insert or replace `value` at `key`.
+    /// Insert or replace `value` at `key` with no DeepStack features.
     ///
     /// Returns `false` without evicting existing entries when caching is
     /// disabled or the tensor exceeds `config.max_bytes`.
     pub fn insert(&mut self, key: VisionEmbedKey, value: ImageEmbeds<R>) -> bool {
+        self.insert_with_deepstack(key, value, Vec::new())
+    }
+
+    /// Insert or replace `value` and its DeepStack layer tensors at `key`.
+    ///
+    /// Returns `false` without evicting existing entries when caching is
+    /// disabled or the combined tensor bytes exceed `config.max_bytes`.
+    pub fn insert_with_deepstack(
+        &mut self,
+        key: VisionEmbedKey,
+        value: ImageEmbeds<R>,
+        deepstack: Vec<Tensor<R>>,
+    ) -> bool {
         if !self.config.is_enabled() {
             return false;
         }
-        let bytes = embeds_byte_size(&value);
+        let bytes = entry_byte_size(&value, &deepstack);
         if bytes > self.config.max_bytes {
             return false;
         }
@@ -173,6 +199,7 @@ impl<R: Runtime<DType = DType>> VisionEmbedCache<R> {
             key,
             CacheEntry {
                 value,
+                deepstack,
                 bytes,
                 last_used: tick,
             },
@@ -208,12 +235,28 @@ pub(crate) fn clone_image_embeds<R: Runtime<DType = DType>>(
     }
 }
 
+/// Clone DeepStack tensor handles without copying device memory.
+pub(crate) fn clone_deepstack<R: Runtime<DType = DType>>(src: &[Tensor<R>]) -> Vec<Tensor<R>> {
+    src.to_vec()
+}
+
 /// Exact byte cost of the embedding tensor inside `value`.
 pub(crate) fn embeds_byte_size<R: Runtime<DType = DType>>(value: &ImageEmbeds<R>) -> usize {
     value
         .embeds
         .numel()
         .saturating_mul(value.embeds.dtype().size_in_bytes())
+}
+
+/// Exact byte cost of an image embedding plus all DeepStack layer tensors.
+pub(crate) fn entry_byte_size<R: Runtime<DType = DType>>(
+    value: &ImageEmbeds<R>,
+    deepstack: &[Tensor<R>],
+) -> usize {
+    deepstack
+        .iter()
+        .map(|t| t.numel().saturating_mul(t.dtype().size_in_bytes()))
+        .fold(embeds_byte_size(value), usize::saturating_add)
 }
 
 /// Compute one combined SHA-256 digest over token limits, image count, and
@@ -364,5 +407,29 @@ mod tests {
         assert_ne!(base, compute_media_digest(4, 128, &[a, b]));
         assert_ne!(base, compute_media_digest(4, 64, &[b, a]));
         assert_ne!(base, compute_media_digest(4, 64, &[a]));
+    }
+
+    #[test]
+    fn deepstack_tensors_are_cached_and_counted_in_used_bytes() {
+        let device = CpuDevice::new();
+        let e = make_embeds(&device, 2, 4, 1.0); // 32 bytes
+        let ds0 = Tensor::<CpuRuntime>::from_slice(&[1.0f32; 8], &[2, 4], &device).expect("ds0"); // 32 bytes
+        let ds1 = Tensor::<CpuRuntime>::from_slice(&[2.0f32; 8], &[2, 4], &device).expect("ds1"); // 32 bytes
+        let expected_bytes = entry_byte_size(&e, &[ds0.clone(), ds1.clone()]);
+        assert_eq!(expected_bytes, 96);
+
+        let mut cache = VisionEmbedCache::<CpuRuntime>::new(VisionEmbedCacheConfig {
+            max_entries: 4,
+            max_bytes: 96,
+        });
+        let key = VisionEmbedKey::new(b"img-ds", 4, 64);
+        assert!(cache.insert_with_deepstack(key, e, vec![ds0, ds1]));
+        assert_eq!(cache.used_bytes(), 96);
+
+        let (hit_img, hit_ds) = cache.get_with_deepstack(&key).expect("cache hit");
+        assert_eq!(hit_img.grid, ImageGrid { nx: 2, ny: 1 });
+        assert_eq!(hit_ds.len(), 2);
+        assert_eq!(hit_ds[0].to_vec::<f32>(), vec![1.0; 8]);
+        assert_eq!(hit_ds[1].to_vec::<f32>(), vec![2.0; 8]);
     }
 }

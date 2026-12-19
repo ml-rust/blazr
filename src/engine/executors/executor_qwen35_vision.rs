@@ -127,6 +127,14 @@ where
                 yield Err(anyhow!("image prompt has no ids: the markers alone are missing"));
                 return;
             }
+            if let Some(llama) = self.qwen3vl_mrope_llama() {
+                let inner =
+                    self.generate_qwen3vl_images(llama, prompt_tokens, images, gen_config, cancel);
+                for await item in inner {
+                    yield item;
+                }
+                return;
+            }
             let (plan, media_digest) = self.qwen35_image_plan(prompt_tokens, images)?;
             let max_seq_len = self.config.max_seq_len();
             let max_tokens =

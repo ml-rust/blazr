@@ -12,12 +12,12 @@ use boostr::model::vision::qwen3vl::{
     Qwen3VlVisionConfig,
 };
 use boostr::model::ModelClient;
-use boostr::{DType, Runtime};
+use boostr::{DType, Runtime, Tensor};
 use splintr::AnyTokenizer;
 
 use super::vision_embed_cache::{
-    clone_image_embeds, compute_media_digest, VisionEmbedCache, VisionEmbedCacheConfig,
-    VisionEmbedKey,
+    clone_deepstack, clone_image_embeds, compute_media_digest, VisionEmbedCache,
+    VisionEmbedCacheConfig, VisionEmbedKey,
 };
 
 /// Text of the marker before an image's rows.
@@ -42,6 +42,9 @@ pub struct ImageTokenLimits {
     /// Most output tokens; `None` keeps the mmproj default.
     pub max_tokens: Option<usize>,
 }
+
+/// One encoded image together with its per-layer DeepStack feature tensors.
+pub(super) type EncodedImageWithDeepstack<R> = (ImageEmbeds<R>, Vec<Tensor<R>>);
 
 /// A loaded Qwen3-VL tower with its marker ids and bounded embedding cache.
 pub struct VisionTower<R: Runtime<DType = DType>> {
@@ -145,16 +148,36 @@ where
 
     /// Encode preprocessed images using the bounded LRU embedding cache.
     ///
-    /// `raw_images[i]` corresponds to `images[i]`. Lookups key on raw image
-    /// bytes and active token limits. Returns the embeddings and one combined
-    /// SHA-256 media digest built from each image's cached key digest. The
-    /// cache mutex is never held across the vision-tower forward pass.
+    /// Delegates to [`Self::encode_cached_with_deepstack`] and drops the
+    /// DeepStack layer tensors for callers that do not use them (Qwen3.5).
     pub fn encode_cached<C>(
         &self,
         client: &C,
         raw_images: &[Vec<u8>],
         images: &[PreprocessedImage],
     ) -> Result<(Vec<ImageEmbeds<R>>, [u8; 32])>
+    where
+        C: ModelClient<R>,
+    {
+        let (entries, media_digest) =
+            self.encode_cached_with_deepstack(client, raw_images, images)?;
+        let embeds = entries.into_iter().map(|(img, _)| img).collect();
+        Ok((embeds, media_digest))
+    }
+
+    /// Encode preprocessed images and their DeepStack layer features using the
+    /// bounded LRU embedding cache.
+    ///
+    /// `raw_images[i]` corresponds to `images[i]`. Lookups key on raw image
+    /// bytes and active token limits. Returns `(ImageEmbeds, deepstack)` pairs
+    /// and one combined SHA-256 media digest. The cache mutex is never held
+    /// across the vision-tower forward pass.
+    pub fn encode_cached_with_deepstack<C>(
+        &self,
+        client: &C,
+        raw_images: &[Vec<u8>],
+        images: &[PreprocessedImage],
+    ) -> Result<(Vec<EncodedImageWithDeepstack<R>>, [u8; 32])>
     where
         C: ModelClient<R>,
     {
@@ -177,29 +200,45 @@ where
                     .embed_cache
                     .lock()
                     .map_err(|_| anyhow!("vision embed cache mutex poisoned"))?;
-                cache.get(&key)
+                cache.get_with_deepstack(&key)
             };
             if let Some(hit) = cached {
                 out.push(hit);
                 continue;
             }
-            let embeds = self
+            if image.pixels.len() != 3 * image.width * image.height {
+                return Err(anyhow!(
+                    "image {index} has {} floats for a {}x{} image, want {}",
+                    image.pixels.len(),
+                    image.width,
+                    image.height,
+                    3 * image.width * image.height
+                ));
+            }
+            let input = Tensor::<R>::from_slice(
+                &image.pixels,
+                &[1, 3, image.height, image.width],
+                client.device(),
+            )
+            .map_err(|e| anyhow!("image {index} failed to upload pixels: {e}"))?;
+            let (embeds, deepstack) = self
                 .tower
-                .encode_image(client, image)
+                .encode_tensor_with_deepstack(client, &input)
                 .map_err(|e| anyhow!("image {index} failed to encode: {e}"))?;
             let entry = ImageEmbeds {
                 embeds,
                 grid: grid_of(image),
             };
             let to_store = clone_image_embeds(&entry);
+            let ds_to_store = clone_deepstack(&deepstack);
             {
                 let mut cache = self
                     .embed_cache
                     .lock()
                     .map_err(|_| anyhow!("vision embed cache mutex poisoned"))?;
-                cache.insert(key, to_store);
+                cache.insert_with_deepstack(key, to_store, ds_to_store);
             }
-            out.push(entry);
+            out.push((entry, deepstack));
         }
         let media_digest = compute_media_digest(min_tokens, max_tokens, &image_sha256s);
         Ok((out, media_digest))

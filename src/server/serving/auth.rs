@@ -15,8 +15,9 @@ struct ApiKeys(Vec<String>);
 /// key a guess matched.
 fn key_matches(keys: &[String], token: &str) -> bool {
     let token = token.as_bytes();
-    keys.iter()
-        .fold(false, |found, key| found | constant_time_eq(key.as_bytes(), token))
+    keys.iter().fold(false, |found, key| {
+        found | constant_time_eq(key.as_bytes(), token)
+    })
 }
 
 /// The `401` reply with `message`.

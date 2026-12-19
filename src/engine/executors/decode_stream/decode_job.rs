@@ -133,12 +133,16 @@ where
 
     /// Check whether this job can run on the single-sequence CUDA graph path.
     #[cfg(feature = "cuda")]
-    fn can_use_cuda_graph(&self) -> bool {
-        let Ok(model) = self.executor.model() else {
+    fn can_use_cuda_graph(
+        cuda_exec: &Executor<boostr::CudaRuntime>,
+        config: &GenerationConfig,
+        media: &DecodeMedia,
+    ) -> bool {
+        let Ok(model) = cuda_exec.model() else {
             return false;
         };
-        let inf = &self.executor.config().inference;
-        let (is_text, is_images) = match &self.media {
+        let inf = &cuda_exec.config().inference;
+        let (is_text, is_images) = match media {
             DecodeMedia::Text => (true, false),
             DecodeMedia::Images { .. } => (false, true),
             DecodeMedia::Multimodal { .. } => (false, false),
@@ -147,7 +151,7 @@ where
             inf.graphs,
             inf.max_batch_size,
             inf.paged_attention,
-            &self.config,
+            config,
             is_text,
             is_images,
             model.needs_gdn_state(),
@@ -185,8 +189,6 @@ where
             tx.is_closed()
         };
         let cancel = PrefillCancel::when(&left);
-        #[cfg(feature = "cuda")]
-        let use_graph = self.can_use_cuda_graph();
         let Self {
             executor,
             prompt,
@@ -196,10 +198,10 @@ where
             ..
         } = self;
         #[cfg(feature = "cuda")]
-        if use_graph {
-            if let Some(cuda_exec) =
-                (&*executor as &dyn std::any::Any).downcast_ref::<Executor<boostr::CudaRuntime>>()
-            {
+        if let Some(cuda_exec) =
+            (&*executor as &dyn std::any::Any).downcast_ref::<Executor<boostr::CudaRuntime>>()
+        {
+            if Self::can_use_cuda_graph(cuda_exec, &config, &media) {
                 let graph_stream = match &media {
                     DecodeMedia::Text => cuda_exec.try_generate_with_graphs(&prompt, &config),
                     DecodeMedia::Images { images } => {

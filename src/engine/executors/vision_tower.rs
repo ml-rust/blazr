@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
+use sha2::{Digest, Sha256};
 
 use boostr::model::qwen35::{ImageEmbeds, ImageGrid, VisionMarkers};
 use boostr::model::vision::qwen3vl::{
@@ -106,6 +107,17 @@ where
     /// The marker ids of the tokenizer this tower was loaded against.
     pub fn markers(&self) -> VisionMarkers {
         self.markers
+    }
+
+    /// Compute the combined SHA-256 media digest for `raw_images` under the
+    /// active token limits without locking `embed_cache`, decoding images, or
+    /// running GPU ops.
+    pub fn media_digest_for_raw(&self, raw_images: &[Vec<u8>]) -> [u8; 32] {
+        media_digest_for_raw_with_limits(
+            self.config.image_min_tokens,
+            self.config.image_max_tokens,
+            raw_images,
+        )
     }
 
     /// Decode, resize, and normalize one image.
@@ -346,6 +358,24 @@ where
     }
 }
 
+/// Compute the combined SHA-256 media digest for `raw_images` under
+/// `(min_tokens, max_tokens)` without locking, decoding, or touching the GPU.
+pub(crate) fn media_digest_for_raw_with_limits(
+    min_tokens: usize,
+    max_tokens: usize,
+    raw_images: &[Vec<u8>],
+) -> [u8; 32] {
+    let sha256s: Vec<[u8; 32]> = raw_images
+        .iter()
+        .map(|raw| {
+            let mut sha256 = [0u8; 32];
+            sha256.copy_from_slice(Sha256::digest(raw).as_slice());
+            sha256
+        })
+        .collect();
+    compute_media_digest(min_tokens, max_tokens, &sha256s)
+}
+
 /// The token grid of a preprocessed image.
 pub fn grid_of(image: &PreprocessedImage) -> ImageGrid {
     ImageGrid {
@@ -375,5 +405,23 @@ mod tests {
     #[test]
     fn marker_text_is_the_three_names_in_order() {
         assert_eq!(IMAGE_MARKER_TEXT, MARKER_NAMES.concat());
+    }
+
+    #[test]
+    fn media_digest_for_raw_matches_vision_embed_key_digest() {
+        let images = vec![b"first-image-bytes".to_vec(), b"second-image".to_vec()];
+        let min_tokens = 16;
+        let max_tokens = 256;
+        let expected_sha256s: Vec<[u8; 32]> = images
+            .iter()
+            .map(|raw| VisionEmbedKey::new(raw, min_tokens, max_tokens).sha256)
+            .collect();
+        let expected = compute_media_digest(min_tokens, max_tokens, &expected_sha256s);
+        let actual = media_digest_for_raw_with_limits(min_tokens, max_tokens, &images);
+        assert_eq!(actual, expected);
+        assert_ne!(
+            actual,
+            media_digest_for_raw_with_limits(min_tokens + 1, max_tokens, &images)
+        );
     }
 }

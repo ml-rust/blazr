@@ -10,6 +10,7 @@ use boostr::inference::kv_cache::LayeredPagedKvCache;
 use boostr::inference::memory::CpuBlockAllocator;
 use boostr::inference::prefix_cache::PrefixCache;
 use boostr::model::LoadedModel;
+use boostr::model::Model;
 use boostr::model::ModelClient;
 use boostr::ops::TensorOps;
 use boostr::{
@@ -325,9 +326,19 @@ where
             return Ok(self);
         };
         let model = self.model()?;
-        if !matches!(model, LoadedModel::Qwen35(_)) {
+        let is_qwen3vl = matches!(
+            model,
+            LoadedModel::Llama(llama)
+                if llama
+                    .config()
+                    .attention
+                    .as_ref()
+                    .and_then(|a| a.rope_sections)
+                    .is_some()
+        );
+        if !matches!(model, LoadedModel::Qwen35(_)) && !is_qwen3vl {
             return Err(anyhow!(
-                "--mmproj needs a qwen35 model; the loaded model is {}",
+                "--mmproj needs a qwen35 or qwen3vl model; the loaded model is {}",
                 model.model_type()
             ));
         }

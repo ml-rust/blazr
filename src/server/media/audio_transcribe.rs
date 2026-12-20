@@ -94,6 +94,7 @@ impl Transcriber for WhisperReader<'_> {
             language: self.request.language,
             translate: self.request.translate,
             max_new_tokens: Some(budget),
+            ..Default::default()
         };
         let recognizer_error = |e: voxr::Error| voxr_narrate::Error::Recognizer {
             reason: format!(

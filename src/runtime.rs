@@ -94,18 +94,29 @@ pub fn open_device(index: usize) -> Result<ServerDevice> {
 /// action when no adapter answers.
 #[cfg(feature = "wgpu")]
 pub fn open_wgpu_device(index: usize) -> Result<boostr::runtime::wgpu::WgpuDevice> {
-    use boostr::runtime::wgpu::{WgpuClient, WgpuDevice};
-    use boostr::RuntimeClient;
+    #[cfg(target_arch = "wasm32")]
+    {
+        anyhow::bail!(
+            "wgpu adapter {index} cannot open synchronously on wasm32: \
+             acquire the WebGPU adapter and device asynchronously and register it \
+             with WgpuClient::install before opening a blazr engine"
+        );
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use boostr::runtime::wgpu::{WgpuClient, WgpuDevice};
+        use boostr::RuntimeClient;
 
-    let client = WgpuClient::new(WgpuDevice::new(index)).map_err(|e| {
-        anyhow::anyhow!(
-            "wgpu adapter {index} did not open: {e}. Install a Vulkan, Metal or DX12 driver, \
-             set device: wgpu:N for another adapter, or pass --cpu"
-        )
-    })?;
-    let device = client.device().clone();
-    tracing::info!("wgpu adapter {index}: {}", device.adapter_name());
-    Ok(device)
+        let client = WgpuClient::new(WgpuDevice::new(index)).map_err(|e| {
+            anyhow::anyhow!(
+                "wgpu adapter {index} did not open: {e}. Install a Vulkan, Metal or DX12 driver, \
+                 set device: wgpu:N for another adapter, or pass --cpu"
+            )
+        })?;
+        let device = client.device().clone();
+        tracing::info!("wgpu adapter {index}: {}", device.adapter_name());
+        Ok(device)
+    }
 }
 
 /// Compile every CUDA inference module for `device` now, so the first

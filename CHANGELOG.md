@@ -12,6 +12,37 @@ preview on crates.io that shares no code with it.
 
 ## [Unreleased]
 
+### Breaking
+
+- Default repeat penalty is now 1.0 instead of 1.1, so callers wanting the previous repetition suppression must pass 1.1 explicitly.
+
+### Added
+
+- The serve command accepts a graphs flag to run eligible single-sequence requests with CUDA graphs.
+- The serve command accepts a maximum loaded models limit with least-recently-used eviction.
+- Chat completion requests accept an optional prompt cache key.
+- The audio transcription endpoint supports Moonshine streaming speech recognition.
+- The rerank endpoint supports cross-encoder GGUF reranking with automatic fallback to bi-encoder scoring.
+- Qwen3 vision-language models gain architecture mapping, multimodal projector loading, DeepStack features, vision embedding caching, multimodal prefix caching, and CUDA graph decoding.
+- Qwen3.5 decode lanes gain bounded multimodal prefix caching keyed by media content and position offset.
+- Qwen3.5 gains multi-token prediction speculative decoding support and configuration.
+- Prompt lookup speculative decoding supports grammar constraints.
+
+### Changed
+
+- Prefix caching is enabled by default when paged attention is active.
+- Server logs record the exact reason at debug level when CUDA graph mode falls back to eager decoding.
+- API key comparison uses a standalone constant-time comparison crate and unused dependencies are removed.
+
+### Fixed
+
+- CUDA graph decoding allows stop sequences and checks eligibility after selecting the CUDA runtime.
+- Multimodal prefix cache hits skip redundant image planning for Qwen3 vision-language and Qwen3.5 models.
+- Vision embedding cache lookups run before preprocessing raw images.
+- Multimodal projector loading accepts Qwen3 vision-language models.
+- Missing rotary position section metadata defaults to unset in GGUF and SafeTensors model configs.
+- Whisper transcription configuration fills default fields cleanly.
+
 ## [0.8.1] - 2026-11-17
 
 ### Fixed

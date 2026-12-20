@@ -20,7 +20,7 @@ use crate::config::GenerationConfig;
 use super::executor::Executor;
 use super::generation::executor_generate_qwen35::DecodeSetup;
 use super::types::{GeneratedToken, PrefillCancel};
-use super::vision_tower::{grid_of, NO_TOWER_ERROR};
+use super::vision_tower::NO_TOWER_ERROR;
 
 impl<R: Runtime<DType = DType>> Executor<R>
 where
@@ -69,8 +69,9 @@ where
             ));
         };
         let markers = tower.markers();
-        let prepared = tower.preprocess(images)?;
-        let grids: Vec<ImageGrid> = prepared.iter().map(grid_of).collect();
+        let client = R::default_client(&self.device);
+        let (embeds, media_digest) = tower.encode_raw_cached(&client, images)?;
+        let grids: Vec<ImageGrid> = embeds.iter().map(|e| e.grid).collect();
         let layout = plan_positions_only(prompt_tokens, &grids, &markers, 0)
             .map_err(|e| anyhow!("image prompt layout: {e}"))?;
         let max_seq_len = self.config.max_seq_len();
@@ -82,8 +83,6 @@ where
                 layout.seq_len + images.len() - prompt_tokens.len(),
             ));
         }
-        let client = R::default_client(&self.device);
-        let (embeds, media_digest) = tower.encode_cached(&client, images, &prepared)?;
         let plan = Qwen35PromptPlan::build(&client, model, prompt_tokens, &embeds, &markers, 0)
             .map_err(|e| anyhow!("image prompt plan: {e}"))?;
         Ok((plan, media_digest))

@@ -76,8 +76,12 @@ mod tests {
 
     #[test]
     fn greedy_with_a_penalty_is_a_greedy_rule() {
+        let penalized = GenerationConfig {
+            repeat_penalty: 1.1,
+            ..GenerationConfig::greedy()
+        };
         for gen in [
-            GenerationConfig::greedy(),
+            penalized.clone(),
             GenerationConfig {
                 frequency_penalty: 0.5,
                 ..greedy_plain()
@@ -95,7 +99,7 @@ mod tests {
             assert_eq!(rule.presence_penalty, gen.presence_penalty);
             rule.check().expect("the default filters are valid");
         }
-        let rule = sample_rule(&GenerationConfig::greedy()).expect("rule");
+        let rule = sample_rule(&penalized).expect("rule");
         assert_eq!((rule.repeat_penalty, rule.penalty_last_n), (1.1, 64));
     }
 

@@ -167,7 +167,7 @@ fn default_min_p() -> f32 {
 }
 
 fn default_repeat_penalty() -> f32 {
-    1.1
+    1.0
 }
 
 fn default_repeat_last_n() -> usize {

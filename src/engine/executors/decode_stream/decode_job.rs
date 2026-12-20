@@ -131,15 +131,16 @@ where
         self
     }
 
-    /// Check whether this job can run on the single-sequence CUDA graph path.
+    /// Check why this job cannot run on the single-sequence CUDA graph path,
+    /// returning `None` when eligible.
     #[cfg(feature = "cuda")]
-    fn can_use_cuda_graph(
+    fn cuda_graph_ineligibility_reason(
         cuda_exec: &Executor<boostr::CudaRuntime>,
         config: &GenerationConfig,
         media: &DecodeMedia,
-    ) -> bool {
+    ) -> Option<&'static str> {
         let Ok(model) = cuda_exec.model() else {
-            return false;
+            return Some("model unavailable");
         };
         let inf = &cuda_exec.config().inference;
         let (is_text, is_images) = match media {
@@ -147,7 +148,7 @@ where
             DecodeMedia::Images { .. } => (false, true),
             DecodeMedia::Multimodal { .. } => (false, false),
         };
-        is_cuda_graph_eligible(
+        cuda_graph_ineligibility_reason(
             inf.graphs,
             inf.max_batch_size,
             inf.paged_attention,
@@ -202,18 +203,24 @@ where
         if let Some(cuda_exec) =
             (&*executor as &dyn std::any::Any).downcast_ref::<Executor<boostr::CudaRuntime>>()
         {
-            if Self::can_use_cuda_graph(cuda_exec, &config, &media) {
-                let graph_stream = match &media {
-                    DecodeMedia::Text => cuda_exec.try_generate_with_graphs(&prompt, &config),
-                    DecodeMedia::Images { images } => {
-                        cuda_exec.try_generate_with_graphs_images(&prompt, images, &config)
+            match Self::cuda_graph_ineligibility_reason(cuda_exec, &config, &media) {
+                None => {
+                    let graph_stream = match &media {
+                        DecodeMedia::Text => cuda_exec.try_generate_with_graphs(&prompt, &config),
+                        DecodeMedia::Images { images } => {
+                            cuda_exec.try_generate_with_graphs_images(&prompt, images, &config)
+                        }
+                        DecodeMedia::Multimodal { .. } => None,
+                    };
+                    if let Some(stream) = graph_stream {
+                        forward_tokens(stream, out, tx, idle, on_step).await;
+                        return;
                     }
-                    DecodeMedia::Multimodal { .. } => None,
-                };
-                if let Some(stream) = graph_stream {
-                    forward_tokens(stream, out, tx, idle, on_step).await;
-                    return;
                 }
+                Some(reason) if cuda_exec.config().inference.graphs => {
+                    tracing::debug!(reason, "CUDA graph decode skipped; falling back to eager");
+                }
+                Some(_) => {}
             }
         }
         let stream = match &media {
@@ -231,9 +238,68 @@ where
     }
 }
 
+/// Return the reason a single-sequence request cannot use CUDA graph
+/// capture/replay, or `None` when it satisfies every precondition.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cuda_graph_ineligibility_reason(
+    graphs_enabled: bool,
+    max_batch_size: usize,
+    paged_attention: bool,
+    gen_config: &GenerationConfig,
+    is_text: bool,
+    is_images: bool,
+    needs_gdn_state: bool,
+    supports_gdn_graph_mode: bool,
+    supports_mrope_graph_mode: bool,
+    supports_hybrid_rows: bool,
+    needs_ssm_state: bool,
+) -> Option<&'static str> {
+    if !graphs_enabled {
+        return Some("graphs disabled");
+    }
+    if max_batch_size != 1 {
+        return Some("max_batch_size != 1");
+    }
+    if paged_attention {
+        return Some("paged attention enabled");
+    }
+    if !gen_config.is_greedy() {
+        return Some("non-greedy temperature");
+    }
+    if gen_config.has_penalties() {
+        return Some("penalties active");
+    }
+    if gen_config.constraint.is_some() {
+        return Some("grammar constraint active");
+    }
+    if gen_config.logprobs {
+        return Some("logprobs requested");
+    }
+    if !gen_config.logit_bias.is_empty() {
+        return Some("logit_bias active");
+    }
+    let model_ok = (needs_gdn_state && supports_gdn_graph_mode)
+        || supports_mrope_graph_mode
+        || (!needs_gdn_state && !supports_hybrid_rows && !needs_ssm_state);
+    if !model_ok {
+        return Some("model architecture unsupported for graphs");
+    }
+    if is_text {
+        return None;
+    }
+    if is_images {
+        if (needs_gdn_state && supports_gdn_graph_mode) || supports_mrope_graph_mode {
+            return None;
+        }
+        return Some("image graph mode unsupported for model");
+    }
+    Some("multimodal media unsupported for graphs")
+}
+
 /// Pure predicate checking whether a single-sequence request satisfies CUDA
 /// graph capture/replay preconditions.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn is_cuda_graph_eligible(
     graphs_enabled: bool,
@@ -248,30 +314,20 @@ pub(super) fn is_cuda_graph_eligible(
     supports_hybrid_rows: bool,
     needs_ssm_state: bool,
 ) -> bool {
-    if !graphs_enabled || max_batch_size != 1 || paged_attention {
-        return false;
-    }
-    if !gen_config.is_greedy()
-        || gen_config.has_penalties()
-        || gen_config.constraint.is_some()
-        || gen_config.logprobs
-        || !gen_config.logit_bias.is_empty()
-    {
-        return false;
-    }
-    let model_ok = (needs_gdn_state && supports_gdn_graph_mode)
-        || supports_mrope_graph_mode
-        || (!needs_gdn_state && !supports_hybrid_rows && !needs_ssm_state);
-    if !model_ok {
-        return false;
-    }
-    if is_text {
-        return true;
-    }
-    if is_images {
-        return (needs_gdn_state && supports_gdn_graph_mode) || supports_mrope_graph_mode;
-    }
-    false
+    cuda_graph_ineligibility_reason(
+        graphs_enabled,
+        max_batch_size,
+        paged_attention,
+        gen_config,
+        is_text,
+        is_images,
+        needs_gdn_state,
+        supports_gdn_graph_mode,
+        supports_mrope_graph_mode,
+        supports_hybrid_rows,
+        needs_ssm_state,
+    )
+    .is_none()
 }
 
 #[cfg(test)]
@@ -325,15 +381,18 @@ mod tests {
         Ok(())
     }
 
-    fn graph_ready_gen() -> GenerationConfig {
-        let mut cfg = GenerationConfig::greedy();
-        cfg.repeat_penalty = 1.0;
-        cfg
+    #[test]
+    fn default_greedy_is_cuda_graph_eligible() {
+        let cfg = GenerationConfig::greedy();
+        assert_eq!(cfg.repeat_penalty, 1.0);
+        assert!(is_cuda_graph_eligible(
+            true, 1, false, &cfg, true, false, false, false, false, false, false
+        ));
     }
 
     #[test]
     fn cuda_graph_eligibility_accepts_llama_and_qwen35_text() {
-        let cfg = graph_ready_gen();
+        let cfg = GenerationConfig::greedy();
         // Llama text.
         assert!(is_cuda_graph_eligible(
             true, 1, false, &cfg, true, false, false, false, false, false, false
@@ -357,7 +416,7 @@ mod tests {
 
     #[test]
     fn cuda_graph_eligibility_rejects_disallowed_configs_and_models() {
-        let cfg = graph_ready_gen();
+        let cfg = GenerationConfig::greedy();
         // Graphs disabled, batch > 1, paged attention on.
         assert!(!is_cuda_graph_eligible(
             false, 1, false, &cfg, true, false, false, false, false, false, false

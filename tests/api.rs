@@ -38,7 +38,7 @@ fn test_generation_config_defaults() {
     assert_eq!(config.top_p, 1.0);
     assert_eq!(config.top_k, 0);
     assert!((config.min_p - 0.05).abs() < f32::EPSILON);
-    assert!((config.repeat_penalty - 1.1).abs() < f32::EPSILON);
+    assert!((config.repeat_penalty - 1.0).abs() < f32::EPSILON);
     assert_eq!(config.frequency_penalty, 0.0);
     assert_eq!(config.presence_penalty, 0.0);
     assert!(config.stop_sequences.is_empty());
@@ -55,13 +55,13 @@ fn test_greedy_config() {
 #[test]
 fn test_generation_config_penalties() {
     let config = blazr::GenerationConfig::default();
-    assert!(config.has_penalties()); // repeat_penalty defaults to 1.1
+    assert!(!config.has_penalties()); // repeat_penalty defaults to 1.0
 
-    let no_penalty = blazr::GenerationConfig {
-        repeat_penalty: 1.0,
+    let with_penalty = blazr::GenerationConfig {
+        repeat_penalty: 1.1,
         ..Default::default()
     };
-    assert!(!no_penalty.has_penalties());
+    assert!(with_penalty.has_penalties());
 }
 
 #[test]

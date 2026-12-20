@@ -367,6 +367,7 @@ mod tests {
         let exec = seeded_executor_ctx(SEED, CTX)?;
         let defaults = GenerationConfig {
             max_tokens: MAX_TOKENS,
+            repeat_penalty: 1.1,
             ..GenerationConfig::greedy()
         };
         assert_eq!((defaults.repeat_penalty, defaults.repeat_last_n), (1.1, 64));
@@ -438,6 +439,7 @@ mod tests {
         let exec = seeded_executor_ctx(SEED, CTX)?;
         let gen = GenerationConfig {
             max_tokens: 8,
+            repeat_penalty: 1.1,
             ..GenerationConfig::greedy()
         };
         let rule = sample_rule(&gen).ok_or_else(|| anyhow!("penalties map to a rule"))?;

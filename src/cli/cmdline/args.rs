@@ -27,7 +27,7 @@ pub struct SamplingArgs {
     #[arg(long)]
     pub min_p: Option<f32>,
 
-    /// Repetition penalty, 1.0 = off [default: generation.repeat_penalty, else 1.1]
+    /// Repetition penalty, 1.0 = off [default: generation.repeat_penalty, else 1.0]
     #[arg(long)]
     pub repeat_penalty: Option<f32>,
 

@@ -308,11 +308,13 @@ inference:
     #[test]
     fn test_generation_config_has_penalties() {
         let mut config = GenerationConfig::default();
-        assert!(config.has_penalties()); // default repeat_penalty = 1.1
-
-        config.repeat_penalty = 1.0;
+        assert_eq!(config.repeat_penalty, 1.0);
         assert!(!config.has_penalties());
 
+        config.repeat_penalty = 1.1;
+        assert!(config.has_penalties());
+
+        config.repeat_penalty = 1.0;
         config.frequency_penalty = 0.5;
         assert!(config.has_penalties());
 

@@ -108,6 +108,9 @@ pub struct Executor<R: Runtime<DType = DType>> {
     /// Shared exact-prefix cache for single-sequence Qwen3.5 GDN + KV state.
     pub(crate) gdn_prefix_cache:
         Option<std::sync::Mutex<crate::engine::lanes::gdn_prefix_cache::GdnPrefixCache<R>>>,
+    /// Shared exact-prefix KV cache for single-sequence Qwen3-VL multimodal prompts.
+    pub(crate) qwen3vl_prefix_cache:
+        Option<std::sync::Mutex<super::qwen3vl_prefix_cache::Qwen3VlPrefixCache<R>>>,
     /// Vision tower for image inputs, loaded from `inference.mmproj`.
     pub(crate) vision_tower: Option<Arc<VisionTower<R>>>,
     /// The draft model of `drafter: model`, shared by every request.
@@ -258,6 +261,15 @@ where
                 ),
             ))
         };
+        let qwen3vl_prefix_cache = if !config.inference.prefix_cache {
+            None
+        } else {
+            Some(std::sync::Mutex::new(
+                super::qwen3vl_prefix_cache::Qwen3VlPrefixCache::new(
+                    super::qwen3vl_prefix_cache::Qwen3VlPrefixCacheConfig::default(),
+                ),
+            ))
+        };
         Self {
             model,
             config,
@@ -269,6 +281,7 @@ where
             paged_pool: std::sync::OnceLock::new(),
             prefix_cache: pools.prefix_cache,
             gdn_prefix_cache,
+            qwen3vl_prefix_cache,
             vision_tower: None,
             draft: None,
             grammar_vocab: std::sync::OnceLock::new(),
@@ -320,7 +333,7 @@ where
     ///
     /// # Errors
     ///
-    /// The loaded model is not `qwen35`, or the tower does not load.
+    /// The loaded model is not `qwen35` or `qwen3vl`, or the tower does not load.
     pub fn with_configured_vision_tower(self) -> Result<Self> {
         let Some(mmproj) = self.config.inference.mmproj.clone() else {
             return Ok(self);

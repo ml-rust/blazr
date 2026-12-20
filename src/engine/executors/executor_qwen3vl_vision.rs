@@ -7,6 +7,7 @@ use anyhow::{anyhow, Result};
 use async_stream::stream;
 use futures::Stream;
 
+use boostr::inference::LayeredKvCache;
 use boostr::model::llama::Llama;
 use boostr::model::qwen35::{plan_positions_only, ImageGrid};
 use boostr::model::vision::qwen3vl::Qwen3VlPromptPlan;
@@ -21,8 +22,10 @@ use boostr::{
 use crate::config::GenerationConfig;
 
 use super::executor::Executor;
+use super::qwen3vl_prefix_cache::kv_snapshot_bytes;
 use super::types::{FinishReason, GeneratedToken, PrefillCancel};
-use super::vision_tower::{grid_of, NO_TOWER_ERROR};
+use super::vision_tower::NO_TOWER_ERROR;
+use crate::engine::lanes::gdn_prefix_cache::clone_kv_prefix;
 
 impl<R: Runtime<DType = DType>> Executor<R>
 where
@@ -58,23 +61,28 @@ where
     }
 
     /// Encode `images` (with DeepStack features) and build a
-    /// [`Qwen3VlPromptPlan`] for `llama`.
+    /// [`Qwen3VlPromptPlan`] for `llama`, returning the combined SHA-256 media
+    /// digest for KV prefix caching.
     ///
-    /// Checks marker layout and context length before running the vision
-    /// encoder.
+    /// Checks the vision embedding cache before decoding/resizing any image.
     pub(super) fn qwen3vl_image_plan(
         &self,
         llama: &Llama<R>,
         prompt_tokens: &[u32],
         images: &[Vec<u8>],
-    ) -> Result<Qwen3VlPromptPlan<R>> {
+    ) -> Result<(Qwen3VlPromptPlan<R>, [u8; 32])> {
         let tower = self
             .vision_tower
             .as_ref()
             .ok_or_else(|| anyhow!("{NO_TOWER_ERROR}"))?;
         let markers = tower.markers();
-        let prepared = tower.preprocess(images)?;
-        let grids: Vec<ImageGrid> = prepared.iter().map(grid_of).collect();
+        let client = R::default_client(&self.device);
+        let (images_with_deepstack, media_digest) =
+            tower.encode_raw_cached_with_deepstack(&client, images)?;
+        let grids: Vec<ImageGrid> = images_with_deepstack
+            .iter()
+            .map(|(img, _)| img.grid)
+            .collect();
         let layout = plan_positions_only(prompt_tokens, &grids, &markers, 0)
             .map_err(|e| anyhow!("image prompt layout: {e}"))?;
         let max_seq_len = self.config.max_seq_len();
@@ -86,22 +94,139 @@ where
                 layout.seq_len + images.len() - prompt_tokens.len(),
             ));
         }
-        let client = R::default_client(&self.device);
-        let (images_with_deepstack, _media_digest) =
-            tower.encode_cached_with_deepstack(&client, images, &prepared)?;
-        Qwen3VlPromptPlan::build(
+        let plan = Qwen3VlPromptPlan::build(
             llama,
             &client,
             prompt_tokens,
             &images_with_deepstack,
             markers,
         )
-        .map_err(|e| anyhow!("qwen3vl image prompt plan: {e}"))
+        .map_err(|e| anyhow!("qwen3vl image prompt plan: {e}"))?;
+        Ok((plan, media_digest))
+    }
+
+    /// Restore the longest strict prefix snapshot matching `(prompt_tokens, media_digest)`
+    /// from `self.qwen3vl_prefix_cache` into `kv_cache`.
+    ///
+    /// Rejects any entry whose remaining suffix contains vision markers so suffix
+    /// prefill stays pure text. Returns `Some((fed_tokens, kv_rows, rope_lag))`
+    /// on a hit, or `None` on a miss or when disabled.
+    fn restore_qwen3vl_prefix(
+        &self,
+        prompt_tokens: &[u32],
+        media_digest: [u8; 32],
+        kv_cache: &mut LayeredKvCache<R>,
+    ) -> Result<Option<(usize, usize, usize)>> {
+        let Some(cache_mutex) = self.qwen3vl_prefix_cache.as_ref() else {
+            return Ok(None);
+        };
+        if prompt_tokens.len() < 2 {
+            return Ok(None);
+        }
+        let client = R::default_client(&self.device);
+        let restored = {
+            let mut cache = cache_mutex
+                .lock()
+                .map_err(|_| anyhow!("qwen3vl_prefix_cache mutex poisoned"))?;
+            let Some(entry) = cache.lookup_longest(prompt_tokens, media_digest) else {
+                return Ok(None);
+            };
+            let prefix_len = entry.tokens.len();
+            if !self.qwen35_all_text_tokens(&prompt_tokens[prefix_len..]) {
+                return Ok(None);
+            }
+            let kv_rows = entry.kv_rows;
+            let rope_lag = entry.rope_lag;
+            kv_cache
+                .install_lane(&entry.kv, 0, &client)
+                .map_err(|e| anyhow!("restoring cached KV prefix into qwen3vl cache: {e}"))?;
+            (prefix_len, kv_rows, rope_lag)
+        };
+        Ok(Some(restored))
+    }
+
+    /// Snapshot batch-1 `kv_cache` at exact `(prompt_tokens, media_digest)` into
+    /// `self.qwen3vl_prefix_cache`.
+    fn store_qwen3vl_prefix(
+        &self,
+        prompt_tokens: &[u32],
+        media_digest: [u8; 32],
+        rope_lag: usize,
+        kv_cache: &LayeredKvCache<R>,
+    ) -> Result<bool> {
+        let Some(cache_mutex) = self.qwen3vl_prefix_cache.as_ref() else {
+            return Ok(false);
+        };
+        let kv_rows = kv_cache.seq_len();
+        if prompt_tokens.len() <= 1 || kv_rows == 0 {
+            return Ok(false);
+        }
+        let max_bytes = {
+            let cache = cache_mutex
+                .lock()
+                .map_err(|_| anyhow!("qwen3vl_prefix_cache mutex poisoned"))?;
+            if !cache.config().is_enabled() {
+                return Ok(false);
+            }
+            cache.config().max_bytes
+        };
+        let bytes = kv_snapshot_bytes(kv_cache, kv_rows);
+        if bytes > max_bytes {
+            return Ok(false);
+        }
+        let client = R::default_client(&self.device);
+        let kv_snap = clone_kv_prefix(&client, kv_cache, kv_rows)?;
+        let mut cache = cache_mutex
+            .lock()
+            .map_err(|_| anyhow!("qwen3vl_prefix_cache mutex poisoned"))?;
+        Ok(cache.insert(
+            prompt_tokens.to_vec(),
+            media_digest,
+            rope_lag,
+            kv_snap,
+            bytes,
+        ))
+    }
+
+    /// Prefill pure text tokens through `llama.forward_embed` with `[p, p, p, 0]`
+    /// IMROPE positions starting at `start_rope_pos` and no DeepStack features.
+    fn prefill_qwen3vl_text_tokens(
+        &self,
+        llama: &Llama<R>,
+        client: &R::Client,
+        tokens: &[u32],
+        kv_cache: &mut LayeredKvCache<R>,
+        start_rope_pos: usize,
+    ) -> Result<Tensor<R>> {
+        let len = tokens.len();
+        let token_tensor = self.create_input_tensor(tokens)?;
+        let embeds = llama
+            .forward_embed(client, &token_tensor)
+            .map_err(|e| anyhow!("Embed lookup failed: {e}"))?
+            .tensor()
+            .clone();
+        let mut pos_data = Vec::with_capacity(4 * len);
+        for _ in 0..3 {
+            for idx in 0..len {
+                let p_usize = start_rope_pos.saturating_add(idx);
+                let p = i32::try_from(p_usize)
+                    .map_err(|_| anyhow!("rope position {p_usize} exceeds i32::MAX"))?;
+                pos_data.push(p);
+            }
+        }
+        pos_data.resize(4 * len, 0i32);
+        let pos = Tensor::<R>::from_slice(&pos_data, &[4, len], &self.device)
+            .map_err(|e| anyhow!("IMROPE position tensor failed: {e}"))?;
+        llama
+            .forward_embeds_with_kv_cache(client, &embeds, kv_cache, Some(&pos), start_rope_pos, None)
+            .map_err(|e| {
+                anyhow!("qwen3vl text suffix prefill of {len} tokens at rope_pos={start_rope_pos} failed: {e}")
+            })
     }
 
     /// Prefill a Qwen3-VL image prompt with DeepStack injection and decode
-    /// subsequent tokens via [`Llama::forward_with_kv_cache`] starting at
-    /// `plan.next_rope_pos`.
+    /// subsequent tokens via [`Llama::forward_embeds_with_kv_cache`] starting at
+    /// `next_rope_pos`.
     pub(super) fn generate_qwen3vl_images<'a>(
         &'a self,
         llama: &'a Llama<R>,
@@ -111,7 +236,7 @@ where
         cancel: PrefillCancel<'a>,
     ) -> impl Stream<Item = Result<GeneratedToken>> + 'a {
         stream! {
-            let plan = self.qwen3vl_image_plan(llama, prompt_tokens, images)?;
+            let (plan, media_digest) = self.qwen3vl_image_plan(llama, prompt_tokens, images)?;
             let max_seq_len = self.config.max_seq_len();
             let max_tokens =
                 crate::engine::token_budget(gen_config.max_tokens, max_seq_len, plan.seq_len);
@@ -120,40 +245,115 @@ where
                 self.contiguous_kv_cache(plan.seq_len, max_tokens)?;
             let client = R::default_client(&self.device);
 
+            let n = prompt_tokens.len();
+            let can_split = n > 1
+                && plan.seq_len > 1
+                && self.qwen3vl_prefix_cache.is_some()
+                && self.qwen35_is_text_token(prompt_tokens[n - 1]);
+            let hit = self.restore_qwen3vl_prefix(prompt_tokens, media_digest, &mut kv_cache)?;
+
             tracing::info!(
                 phase = "prefill_start",
                 backend = "qwen3vl",
-                prompt_tokens = prompt_tokens.len(),
+                prompt_tokens = n,
                 prompt_rows = plan.seq_len,
                 deepstack_layers = plan.deepstack_layers.len(),
+                cache_hit_tokens = hit.map_or(0, |(fed, _, _)| fed),
             );
             let t0 = std::time::Instant::now();
-            let prefilled = cancel.run(0..1, 0, |_| {
-                let deepstack_opt = if plan.deepstack_layers.is_empty() {
-                    None
-                } else {
-                    Some((plan.deepstack_layers.as_slice(), &plan.visual_token_indices))
-                };
-                llama
-                    .forward_embeds_with_kv_cache(
+            let (prefilled, next_rope_pos) = if let Some((fed, kv_rows, rope_lag)) = hit {
+                let start_rope = kv_rows.saturating_sub(rope_lag);
+                let out = cancel.run(0..1, 0, |_| {
+                    self.prefill_qwen3vl_text_tokens(
+                        llama,
                         &client,
-                        &plan.embeds,
+                        &prompt_tokens[fed..],
                         &mut kv_cache,
-                        Some(&plan.positions),
-                        0,
-                        deepstack_opt,
+                        start_rope,
                     )
-                    .map_err(|e| {
-                        anyhow!(
-                            "qwen3vl image prefill of {} rows failed: {e}",
-                            plan.seq_len
+                })?;
+                let next_rope = start_rope.saturating_add(n - fed);
+                (out, next_rope)
+            } else if can_split {
+                let rows = plan.seq_len;
+                let prefix_rows = rows - 1;
+                let rope_lag = rows.saturating_sub(plan.next_rope_pos);
+                let out = cancel.run(0..1, 0, |_| {
+                    let prefix_embeds = plan
+                        .embeds
+                        .narrow(1, 0, prefix_rows)
+                        .map_err(|e| anyhow!("slicing qwen3vl prefix embeds failed: {e}"))?
+                        .contiguous()
+                        .map_err(|e| anyhow!("contiguous qwen3vl prefix embeds failed: {e}"))?;
+                    let prefix_pos = plan
+                        .positions
+                        .narrow(1, 0, prefix_rows)
+                        .map_err(|e| anyhow!("slicing qwen3vl prefix positions failed: {e}"))?
+                        .contiguous()
+                        .map_err(|e| anyhow!("contiguous qwen3vl prefix positions failed: {e}"))?;
+                    let deepstack_opt = if plan.deepstack_layers.is_empty() {
+                        None
+                    } else {
+                        Some((plan.deepstack_layers.as_slice(), &plan.visual_token_indices))
+                    };
+                    llama
+                        .forward_embeds_with_kv_cache(
+                            &client,
+                            &prefix_embeds,
+                            &mut kv_cache,
+                            Some(&prefix_pos),
+                            0,
+                            deepstack_opt,
                         )
-                    })
-            })?;
+                        .map_err(|e| {
+                            anyhow!("qwen3vl image prefix prefill of {prefix_rows} rows failed: {e}")
+                        })?;
+                    if let Err(e) = self.store_qwen3vl_prefix(
+                        &prompt_tokens[..n - 1],
+                        media_digest,
+                        rope_lag,
+                        &kv_cache,
+                    ) {
+                        tracing::warn!("qwen3vl KV prefix cache insert skipped: {e}");
+                    }
+                    let tail_rope = prefix_rows.saturating_sub(rope_lag);
+                    self.prefill_qwen3vl_text_tokens(
+                        llama,
+                        &client,
+                        &prompt_tokens[n - 1..],
+                        &mut kv_cache,
+                        tail_rope,
+                    )
+                })?;
+                (out, plan.next_rope_pos)
+            } else {
+                let out = cancel.run(0..1, 0, |_| {
+                    let deepstack_opt = if plan.deepstack_layers.is_empty() {
+                        None
+                    } else {
+                        Some((plan.deepstack_layers.as_slice(), &plan.visual_token_indices))
+                    };
+                    llama
+                        .forward_embeds_with_kv_cache(
+                            &client,
+                            &plan.embeds,
+                            &mut kv_cache,
+                            Some(&plan.positions),
+                            0,
+                            deepstack_opt,
+                        )
+                        .map_err(|e| {
+                            anyhow!(
+                                "qwen3vl image prefill of {} rows failed: {e}",
+                                plan.seq_len
+                            )
+                        })
+                })?;
+                (out, plan.next_rope_pos)
+            };
             let Some(mut logits) = prefilled else {
                 return;
             };
-            let next_rope_pos = plan.next_rope_pos;
             drop(plan);
             tracing::info!(
                 "Prefill: {:?} (kv={}, next_rope_pos={})",
@@ -170,26 +370,43 @@ where
                 let cur_logits = &logits;
                 let pending = self.sample_begin(cur_logits, &mut sampler, gen_config, None)?;
 
-                let next_input = pending.tensor.reshape(&[1, 1])?;
-                let step_embeds = llama
-                    .forward_embed(&client, &next_input)
-                    .map_err(|e| anyhow!("Embed lookup failed: {e}"))?
-                    .tensor()
-                    .clone();
-                let p = i32::try_from(rope_pos)
-                    .map_err(|_| anyhow!("rope position {rope_pos} exceeds i32::MAX"))?;
-                let step_pos = Tensor::<R>::from_slice(&[p, p, p, 0i32], &[4, 1], &self.device)
-                    .map_err(|e| anyhow!("IMROPE position tensor failed: {e}"))?;
-                let next_logits = llama
-                    .forward_embeds_with_kv_cache(
+                if i == 0 {
+                    let next_token = self.sample_finish(&pending, &mut sampler)?;
+                    let finish = self.decode_finish_reason(next_token, i, max_tokens);
+                    tracing::trace!(
+                        "Token {}: id={} sync={:?} total={:?}",
+                        i + 1,
+                        next_token,
+                        t1.elapsed(),
+                        t1.elapsed()
+                    );
+                    yield Ok(self.make_token(
+                        next_token,
+                        &mut sampler.text,
+                        cur_logits,
+                        gen_config,
+                        finish,
+                    )?);
+                    if finish == Some(FinishReason::Eos) || i + 1 == max_tokens {
+                        break;
+                    }
+                    logits = self.qwen3vl_decode_step(
+                        llama,
                         &client,
-                        &step_embeds,
+                        &pending.tensor,
                         &mut kv_cache,
-                        Some(&step_pos),
                         rope_pos,
-                        None,
-                    )
-                    .map_err(|e| anyhow!("Forward pass failed: {e}"))?;
+                    )?;
+                    continue;
+                }
+
+                let next_logits = self.qwen3vl_decode_step(
+                    llama,
+                    &client,
+                    &pending.tensor,
+                    &mut kv_cache,
+                    rope_pos,
+                )?;
                 let fwd_time = t1.elapsed();
 
                 let t2 = std::time::Instant::now();
@@ -219,5 +436,35 @@ where
             }
             tracing::info!(phase = "decode_end", backend = "qwen3vl");
         }
+    }
+
+    fn qwen3vl_decode_step(
+        &self,
+        llama: &Llama<R>,
+        client: &R::Client,
+        pending_token: &Tensor<R>,
+        kv_cache: &mut LayeredKvCache<R>,
+        rope_pos: usize,
+    ) -> Result<Tensor<R>> {
+        let next_input = pending_token.reshape(&[1, 1])?;
+        let step_embeds = llama
+            .forward_embed(client, &next_input)
+            .map_err(|e| anyhow!("Embed lookup failed: {e}"))?
+            .tensor()
+            .clone();
+        let p = i32::try_from(rope_pos)
+            .map_err(|_| anyhow!("rope position {rope_pos} exceeds i32::MAX"))?;
+        let step_pos = Tensor::<R>::from_slice(&[p, p, p, 0i32], &[4, 1], &self.device)
+            .map_err(|e| anyhow!("IMROPE position tensor failed: {e}"))?;
+        llama
+            .forward_embeds_with_kv_cache(
+                client,
+                &step_embeds,
+                kv_cache,
+                Some(&step_pos),
+                rope_pos,
+                None,
+            )
+            .map_err(|e| anyhow!("Forward pass failed: {e}"))
     }
 }

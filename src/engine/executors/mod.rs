@@ -15,6 +15,7 @@ pub(super) mod finish_reason;
 pub(super) mod generation;
 pub(super) mod paged_pool;
 pub mod pooling;
+pub mod qwen3vl_prefix_cache;
 pub(super) mod sampler;
 pub(super) mod types;
 pub(super) mod unsupported;

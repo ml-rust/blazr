@@ -22,7 +22,7 @@ use boostr::{
 use crate::config::GenerationConfig;
 
 use super::executor::Executor;
-use super::qwen3vl_prefix_cache::kv_snapshot_bytes;
+use super::qwen3vl_prefix_cache::{kv_snapshot_bytes, Qwen3VlPrefixEntry};
 use super::types::{FinishReason, GeneratedToken, PrefillCancel};
 use super::vision_tower::NO_TOWER_ERROR;
 use crate::engine::lanes::gdn_prefix_cache::clone_kv_prefix;
@@ -105,44 +105,84 @@ where
         Ok((plan, media_digest))
     }
 
+    /// Lock `self.qwen3vl_prefix_cache`, find the longest valid strict prefix
+    /// for `(prompt_tokens, media_digest)`, and run `f` on the validated entry
+    /// and its `(prefix_len, kv_rows, rope_lag)`.
+    ///
+    /// Rejects entries with `prefix_len == 0`, non-text suffix tokens, or
+    /// expanded row count (`kv_rows + (prompt_tokens.len() - prefix_len)`)
+    /// exceeding `max_seq_len`.
+    fn with_qwen3vl_prefix_entry<T>(
+        &self,
+        prompt_tokens: &[u32],
+        media_digest: [u8; 32],
+        max_seq_len: usize,
+        f: impl FnOnce(&Qwen3VlPrefixEntry<R>, (usize, usize, usize)) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some(cache_mutex) = self.qwen3vl_prefix_cache.as_ref() else {
+            return Ok(None);
+        };
+        let n = prompt_tokens.len();
+        if n < 2 {
+            return Ok(None);
+        }
+        let mut cache = cache_mutex
+            .lock()
+            .map_err(|_| anyhow!("qwen3vl_prefix_cache mutex poisoned"))?;
+        let Some(entry) = cache.lookup_longest(prompt_tokens, media_digest) else {
+            return Ok(None);
+        };
+        let prefix_len = entry.tokens.len();
+        if prefix_len == 0 || !self.qwen35_all_text_tokens(&prompt_tokens[prefix_len..]) {
+            return Ok(None);
+        }
+        let kv_rows = entry.kv_rows;
+        if kv_rows
+            .checked_add(n - prefix_len)
+            .is_none_or(|rows| rows > max_seq_len)
+        {
+            return Ok(None);
+        }
+        f(entry, (prefix_len, kv_rows, entry.rope_lag)).map(Some)
+    }
+
+    /// Peek `self.qwen3vl_prefix_cache` for the longest strict prefix matching
+    /// `(prompt_tokens, media_digest)` without allocating a KV cache or cloning
+    /// tensors.
+    ///
+    /// Rejects entries with `fed == 0`, non-text suffix tokens, or expanded row
+    /// count (`kv_rows + (prompt_tokens.len() - fed)`) exceeding `max_seq_len`.
+    /// Returns `Some((fed_tokens, kv_rows, rope_lag))` on a hit.
+    fn peek_qwen3vl_prefix(
+        &self,
+        prompt_tokens: &[u32],
+        media_digest: [u8; 32],
+        max_seq_len: usize,
+    ) -> Result<Option<(usize, usize, usize)>> {
+        self.with_qwen3vl_prefix_entry(prompt_tokens, media_digest, max_seq_len, |_, hit| Ok(hit))
+    }
+
     /// Restore the longest strict prefix snapshot matching `(prompt_tokens, media_digest)`
     /// from `self.qwen3vl_prefix_cache` into `kv_cache`.
     ///
-    /// Rejects any entry whose remaining suffix contains vision markers so suffix
-    /// prefill stays pure text. Returns `Some((fed_tokens, kv_rows, rope_lag))`
-    /// on a hit, or `None` on a miss or when disabled.
+    /// Rejects any entry with `fed == 0`, whose remaining suffix contains vision
+    /// markers, or whose expanded row count exceeds `max_seq_len`. Returns
+    /// `Some((fed_tokens, kv_rows, rope_lag))` on a hit, or `None` on a miss or
+    /// when disabled.
     fn restore_qwen3vl_prefix(
         &self,
         prompt_tokens: &[u32],
         media_digest: [u8; 32],
+        max_seq_len: usize,
         kv_cache: &mut LayeredKvCache<R>,
     ) -> Result<Option<(usize, usize, usize)>> {
-        let Some(cache_mutex) = self.qwen3vl_prefix_cache.as_ref() else {
-            return Ok(None);
-        };
-        if prompt_tokens.len() < 2 {
-            return Ok(None);
-        }
-        let client = R::default_client(&self.device);
-        let restored = {
-            let mut cache = cache_mutex
-                .lock()
-                .map_err(|_| anyhow!("qwen3vl_prefix_cache mutex poisoned"))?;
-            let Some(entry) = cache.lookup_longest(prompt_tokens, media_digest) else {
-                return Ok(None);
-            };
-            let prefix_len = entry.tokens.len();
-            if !self.qwen35_all_text_tokens(&prompt_tokens[prefix_len..]) {
-                return Ok(None);
-            }
-            let kv_rows = entry.kv_rows;
-            let rope_lag = entry.rope_lag;
+        self.with_qwen3vl_prefix_entry(prompt_tokens, media_digest, max_seq_len, |entry, hit| {
+            let client = R::default_client(&self.device);
             kv_cache
                 .install_lane(&entry.kv, 0, &client)
                 .map_err(|e| anyhow!("restoring cached KV prefix into qwen3vl cache: {e}"))?;
-            (prefix_len, kv_rows, rope_lag)
-        };
-        Ok(Some(restored))
+            Ok(hit)
+        })
     }
 
     /// Snapshot batch-1 `kv_cache` at exact `(prompt_tokens, media_digest)` into
@@ -236,120 +276,194 @@ where
         cancel: PrefillCancel<'a>,
     ) -> impl Stream<Item = Result<GeneratedToken>> + 'a {
         stream! {
-            let (plan, media_digest) = self.qwen3vl_image_plan(llama, prompt_tokens, images)?;
+            let media_digest = self
+                .vision_tower
+                .as_ref()
+                .ok_or_else(|| anyhow!("{NO_TOWER_ERROR}"))?
+                .media_digest_for_raw(images);
             let max_seq_len = self.config.max_seq_len();
-            let max_tokens =
-                crate::engine::token_budget(gen_config.max_tokens, max_seq_len, plan.seq_len);
+            let n = prompt_tokens.len();
             let mut sampler = self.sampler_state(prompt_tokens, gen_config)?;
-            let (mut kv_cache, _fresh_cache) =
-                self.contiguous_kv_cache(plan.seq_len, max_tokens)?;
             let client = R::default_client(&self.device);
 
-            let n = prompt_tokens.len();
+            let peek = self.peek_qwen3vl_prefix(prompt_tokens, media_digest, max_seq_len)?;
+            let restored = if let Some((peek_fed, peek_kv_rows, _)) = peek {
+                let prompt_rows = peek_kv_rows.saturating_add(n - peek_fed);
+                let max_tokens =
+                    crate::engine::token_budget(gen_config.max_tokens, max_seq_len, prompt_rows);
+                let (mut kv_cache, _fresh_cache) =
+                    self.contiguous_kv_cache(prompt_rows, max_tokens)?;
+                match self.restore_qwen3vl_prefix(
+                    prompt_tokens,
+                    media_digest,
+                    max_seq_len,
+                    &mut kv_cache,
+                )? {
+                    Some((fed, kv_rows, rope_lag)) => {
+                        let actual_rows = kv_rows.saturating_add(n - fed);
+                        let actual_max_tokens = crate::engine::token_budget(
+                            gen_config.max_tokens,
+                            max_seq_len,
+                            actual_rows,
+                        );
+                        Some((kv_cache, actual_rows, actual_max_tokens, (fed, kv_rows, rope_lag)))
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            let (plan, mut kv_cache, prompt_rows, max_tokens, hit) =
+                if let Some((kv_cache, rows, max_tokens, hit_info)) = restored {
+                    (None, kv_cache, rows, max_tokens, Some(hit_info))
+                } else {
+                    let (plan, _) = self.qwen3vl_image_plan(llama, prompt_tokens, images)?;
+                    let rows = plan.seq_len;
+                    let max_tokens =
+                        crate::engine::token_budget(gen_config.max_tokens, max_seq_len, rows);
+                    let (kv_cache, _fresh_cache) = self.contiguous_kv_cache(rows, max_tokens)?;
+                    (Some(plan), kv_cache, rows, max_tokens, None)
+                };
+
             let can_split = n > 1
-                && plan.seq_len > 1
+                && prompt_rows > 1
                 && self.qwen3vl_prefix_cache.is_some()
                 && self.qwen35_is_text_token(prompt_tokens[n - 1]);
-            let hit = self.restore_qwen3vl_prefix(prompt_tokens, media_digest, &mut kv_cache)?;
+            let deepstack_layers = plan.as_ref().map_or(0, |p| p.deepstack_layers.len());
 
             tracing::info!(
                 phase = "prefill_start",
                 backend = "qwen3vl",
                 prompt_tokens = n,
-                prompt_rows = plan.seq_len,
-                deepstack_layers = plan.deepstack_layers.len(),
+                prompt_rows = prompt_rows,
+                deepstack_layers = deepstack_layers,
                 cache_hit_tokens = hit.map_or(0, |(fed, _, _)| fed),
             );
             let t0 = std::time::Instant::now();
             let (prefilled, next_rope_pos) = if let Some((fed, kv_rows, rope_lag)) = hit {
                 let start_rope = kv_rows.saturating_sub(rope_lag);
                 let out = cancel.run(0..1, 0, |_| {
-                    self.prefill_qwen3vl_text_tokens(
-                        llama,
-                        &client,
-                        &prompt_tokens[fed..],
-                        &mut kv_cache,
-                        start_rope,
-                    )
+                    if can_split && fed < n - 1 {
+                        self.prefill_qwen3vl_text_tokens(
+                            llama,
+                            &client,
+                            &prompt_tokens[fed..n - 1],
+                            &mut kv_cache,
+                            start_rope,
+                        )?;
+                        if let Err(e) = self.store_qwen3vl_prefix(
+                            &prompt_tokens[..n - 1],
+                            media_digest,
+                            rope_lag,
+                            &kv_cache,
+                        ) {
+                            tracing::warn!("qwen3vl KV prefix cache insert skipped: {e}");
+                        }
+                        let tail_rope = kv_cache.seq_len().saturating_sub(rope_lag);
+                        self.prefill_qwen3vl_text_tokens(
+                            llama,
+                            &client,
+                            &prompt_tokens[n - 1..],
+                            &mut kv_cache,
+                            tail_rope,
+                        )
+                    } else {
+                        self.prefill_qwen3vl_text_tokens(
+                            llama,
+                            &client,
+                            &prompt_tokens[fed..],
+                            &mut kv_cache,
+                            start_rope,
+                        )
+                    }
                 })?;
                 let next_rope = start_rope.saturating_add(n - fed);
                 (out, next_rope)
-            } else if can_split {
-                let rows = plan.seq_len;
-                let prefix_rows = rows - 1;
-                let rope_lag = rows.saturating_sub(plan.next_rope_pos);
-                let out = cancel.run(0..1, 0, |_| {
-                    let prefix_embeds = plan
-                        .embeds
-                        .narrow(1, 0, prefix_rows)
-                        .map_err(|e| anyhow!("slicing qwen3vl prefix embeds failed: {e}"))?
-                        .contiguous()
-                        .map_err(|e| anyhow!("contiguous qwen3vl prefix embeds failed: {e}"))?;
-                    let prefix_pos = plan
-                        .positions
-                        .narrow(1, 0, prefix_rows)
-                        .map_err(|e| anyhow!("slicing qwen3vl prefix positions failed: {e}"))?
-                        .contiguous()
-                        .map_err(|e| anyhow!("contiguous qwen3vl prefix positions failed: {e}"))?;
-                    let deepstack_opt = if plan.deepstack_layers.is_empty() {
-                        None
-                    } else {
-                        Some((plan.deepstack_layers.as_slice(), &plan.visual_token_indices))
-                    };
-                    llama
-                        .forward_embeds_with_kv_cache(
-                            &client,
-                            &prefix_embeds,
-                            &mut kv_cache,
-                            Some(&prefix_pos),
-                            0,
-                            deepstack_opt,
-                        )
-                        .map_err(|e| {
-                            anyhow!("qwen3vl image prefix prefill of {prefix_rows} rows failed: {e}")
-                        })?;
-                    if let Err(e) = self.store_qwen3vl_prefix(
-                        &prompt_tokens[..n - 1],
-                        media_digest,
-                        rope_lag,
-                        &kv_cache,
-                    ) {
-                        tracing::warn!("qwen3vl KV prefix cache insert skipped: {e}");
-                    }
-                    let tail_rope = prefix_rows.saturating_sub(rope_lag);
-                    self.prefill_qwen3vl_text_tokens(
-                        llama,
-                        &client,
-                        &prompt_tokens[n - 1..],
-                        &mut kv_cache,
-                        tail_rope,
-                    )
-                })?;
-                (out, plan.next_rope_pos)
-            } else {
-                let out = cancel.run(0..1, 0, |_| {
-                    let deepstack_opt = if plan.deepstack_layers.is_empty() {
-                        None
-                    } else {
-                        Some((plan.deepstack_layers.as_slice(), &plan.visual_token_indices))
-                    };
-                    llama
-                        .forward_embeds_with_kv_cache(
-                            &client,
-                            &plan.embeds,
-                            &mut kv_cache,
-                            Some(&plan.positions),
-                            0,
-                            deepstack_opt,
-                        )
-                        .map_err(|e| {
-                            anyhow!(
-                                "qwen3vl image prefill of {} rows failed: {e}",
-                                plan.seq_len
+            } else if let Some(ref plan) = plan {
+                if can_split {
+                    let rows = plan.seq_len;
+                    let prefix_rows = rows - 1;
+                    let rope_lag = rows.saturating_sub(plan.next_rope_pos);
+                    let out = cancel.run(0..1, 0, |_| {
+                        let prefix_embeds = plan
+                            .embeds
+                            .narrow(1, 0, prefix_rows)
+                            .map_err(|e| anyhow!("slicing qwen3vl prefix embeds failed: {e}"))?
+                            .contiguous()
+                            .map_err(|e| anyhow!("contiguous qwen3vl prefix embeds failed: {e}"))?;
+                        let prefix_pos = plan
+                            .positions
+                            .narrow(1, 0, prefix_rows)
+                            .map_err(|e| anyhow!("slicing qwen3vl prefix positions failed: {e}"))?
+                            .contiguous()
+                            .map_err(|e| {
+                                anyhow!("contiguous qwen3vl prefix positions failed: {e}")
+                            })?;
+                        let deepstack_opt = if plan.deepstack_layers.is_empty() {
+                            None
+                        } else {
+                            Some((plan.deepstack_layers.as_slice(), &plan.visual_token_indices))
+                        };
+                        llama
+                            .forward_embeds_with_kv_cache(
+                                &client,
+                                &prefix_embeds,
+                                &mut kv_cache,
+                                Some(&prefix_pos),
+                                0,
+                                deepstack_opt,
                             )
-                        })
-                })?;
-                (out, plan.next_rope_pos)
+                            .map_err(|e| {
+                                anyhow!(
+                                    "qwen3vl image prefix prefill of {prefix_rows} rows failed: {e}"
+                                )
+                            })?;
+                        if let Err(e) = self.store_qwen3vl_prefix(
+                            &prompt_tokens[..n - 1],
+                            media_digest,
+                            rope_lag,
+                            &kv_cache,
+                        ) {
+                            tracing::warn!("qwen3vl KV prefix cache insert skipped: {e}");
+                        }
+                        let tail_rope = prefix_rows.saturating_sub(rope_lag);
+                        self.prefill_qwen3vl_text_tokens(
+                            llama,
+                            &client,
+                            &prompt_tokens[n - 1..],
+                            &mut kv_cache,
+                            tail_rope,
+                        )
+                    })?;
+                    (out, plan.next_rope_pos)
+                } else {
+                    let out = cancel.run(0..1, 0, |_| {
+                        let deepstack_opt = if plan.deepstack_layers.is_empty() {
+                            None
+                        } else {
+                            Some((plan.deepstack_layers.as_slice(), &plan.visual_token_indices))
+                        };
+                        llama
+                            .forward_embeds_with_kv_cache(
+                                &client,
+                                &plan.embeds,
+                                &mut kv_cache,
+                                Some(&plan.positions),
+                                0,
+                                deepstack_opt,
+                            )
+                            .map_err(|e| {
+                                anyhow!(
+                                    "qwen3vl image prefill of {} rows failed: {e}",
+                                    plan.seq_len
+                                )
+                            })
+                    })?;
+                    (out, plan.next_rope_pos)
+                }
+            } else {
+                unreachable!("qwen3vl prefix miss always builds a prompt plan");
             };
             let Some(mut logits) = prefilled else {
                 return;

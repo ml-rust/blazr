@@ -23,7 +23,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice (not a vulnerability); migrate to jiff in a dedicated pass" },
+]
 
 # ────────────────────────────────────────────────────────────────────────
 # Licences: an allow-list. A transitive bump cannot add a stronger

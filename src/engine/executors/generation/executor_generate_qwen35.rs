@@ -328,6 +328,43 @@ where
         Ok(completed.is_some())
     }
 
+    /// Peek `self.gdn_prefix_cache` for the longest strict prefix matching
+    /// `(prompt_tokens, media_digest)` without cloning KV or GDN tensors.
+    ///
+    /// For multimodal lookups (`media_digest.is_some()`), rejects entries with
+    /// `fed == 0`, non-text suffix tokens, or expanded row count
+    /// (`kv_rows + (prompt_tokens.len() - fed)`) exceeding `max_seq_len`.
+    /// Returns `Some((fed_tokens, kv_rows, rope_lag))` on a hit.
+    pub(in crate::engine) fn has_gdn_prefix_hit(
+        &self,
+        prompt_tokens: &[u32],
+        media_digest: Option<[u8; 32]>,
+    ) -> Option<(usize, usize, usize)> {
+        let cache_mutex = self.gdn_prefix_cache.as_ref()?;
+        let n = prompt_tokens.len();
+        if n < 2 {
+            return None;
+        }
+        let max_seq_len = self.config.max_seq_len();
+        let mut cache = cache_mutex.lock().ok()?;
+        let entry = cache.lookup_longest(prompt_tokens, media_digest)?;
+        let fed = entry.tokens.len();
+        if fed == 0 {
+            return None;
+        }
+        if media_digest.is_some() && !self.qwen35_all_text_tokens(&prompt_tokens[fed..]) {
+            return None;
+        }
+        let kv_rows = entry.kv.seq_len();
+        if kv_rows
+            .checked_add(n - fed)
+            .is_none_or(|rows| rows > max_seq_len)
+        {
+            return None;
+        }
+        Some((fed, kv_rows, entry.rope_lag))
+    }
+
     /// Restore the longest strict prefix snapshot matching `(prompt_tokens, media_digest)`
     /// from `self.gdn_prefix_cache` into `(kv_cache, gdn_state)`.
     ///
@@ -348,6 +385,7 @@ where
         if prompt_tokens.len() < 2 {
             return Ok(None);
         }
+        let max_seq_len = self.config.max_seq_len();
         let client = R::default_client(&self.device);
         let restored = {
             let mut cache = cache_mutex
@@ -357,11 +395,20 @@ where
                 return Ok(None);
             };
             let prefix_len = entry.tokens.len();
+            if prefix_len == 0 {
+                return Ok(None);
+            }
             if media_digest.is_some() && !self.qwen35_all_text_tokens(&prompt_tokens[prefix_len..])
             {
                 return Ok(None);
             }
             let kv_rows = entry.kv.seq_len();
+            if kv_rows
+                .checked_add(prompt_tokens.len() - prefix_len)
+                .is_none_or(|rows| rows > max_seq_len)
+            {
+                return Ok(None);
+            }
             let rope_lag = entry.rope_lag;
             kv_cache
                 .install_lane(&entry.kv, 0, &client)
@@ -457,32 +504,104 @@ where
         setup: DecodeSetup<R>,
         cancel: PrefillCancel<'a>,
     ) -> impl Stream<Item = Result<GeneratedToken>> + 'a {
+        self.generate_qwen35_with_fallback(
+            prompt_tokens,
+            gen_config,
+            setup,
+            None::<fn() -> Result<(Qwen35PromptPlan<R>, [u8; 32])>>,
+            cancel,
+        )
+    }
+
+    /// [`Self::generate_qwen35`] with an optional closure that rebuilds a
+    /// multimodal [`Qwen35PromptPlan`] if a prefix snapshot was evicted between
+    /// the lightweight peek and `restore_gdn_prefix`.
+    pub(in crate::engine) fn generate_qwen35_with_fallback<'a, F>(
+        &'a self,
+        prompt_tokens: &'a [u32],
+        gen_config: &'a GenerationConfig,
+        setup: DecodeSetup<R>,
+        fallback_plan: Option<F>,
+        cancel: PrefillCancel<'a>,
+    ) -> impl Stream<Item = Result<GeneratedToken>> + 'a
+    where
+        F: FnOnce() -> Result<(Qwen35PromptPlan<R>, [u8; 32])> + 'a,
+    {
         stream! {
             let DecodeSetup {
                 input,
-                max_tokens,
+                mut max_tokens,
                 mut sampler,
                 plan,
                 media_digest,
             } = setup;
 
-            let prompt_rows = plan.as_ref().map_or(prompt_tokens.len(), Qwen35PromptPlan::seq_len);
+            let n = prompt_tokens.len();
+            let hit_hint = if plan.is_none() && media_digest.is_some() {
+                self.has_gdn_prefix_hit(prompt_tokens, media_digest)
+            } else {
+                None
+            };
+            let mut prompt_rows = match (&plan, hit_hint) {
+                (Some(p), _) => p.seq_len(),
+                (None, Some((fed, kv_rows, _))) => kv_rows.saturating_add(n - fed),
+                (None, None) => n,
+            };
             let max_seq_len = self.config.max_seq_len();
             let initial_capacity = prompt_rows.saturating_add(max_tokens).min(max_seq_len);
             let (mut kv_cache, mut gdn_state) = self.qwen35_caches(initial_capacity, max_seq_len)?;
 
-            tracing::info!(phase = "prefill_start", backend = "qwen35", prompt_tokens = prompt_tokens.len(), prompt_rows = prompt_rows);
-            let t0 = std::time::Instant::now();
-            let n = prompt_tokens.len();
-            let can_split = n > 1
-                && self.gdn_prefix_cache.is_some()
-                && (plan.is_none() || self.qwen35_is_text_token(prompt_tokens[n - 1]));
             let hit = self.restore_gdn_prefix(
                 prompt_tokens,
                 media_digest,
                 &mut kv_cache,
                 &mut gdn_state,
             )?;
+            let (plan, media_digest, hit) = match (plan, media_digest, hit) {
+                (None, Some(_), None) => {
+                    let Some(build_plan) = fallback_plan else {
+                        yield Err(anyhow!(
+                            "multimodal GDN prefix evicted before restore and no fallback plan builder provided"
+                        ));
+                        return;
+                    };
+                    let (fb_plan, fb_digest) = build_plan()?;
+                    let fb_rows = fb_plan.seq_len();
+                    prompt_rows = fb_rows;
+                    max_tokens =
+                        crate::engine::token_budget(gen_config.max_tokens, max_seq_len, fb_rows);
+                    let needed = fb_rows.saturating_add(max_tokens).min(max_seq_len);
+                    if needed > initial_capacity {
+                        let (new_kv, new_gdn) = self.qwen35_caches(needed, max_seq_len)?;
+                        kv_cache = new_kv;
+                        gdn_state = new_gdn;
+                    }
+                    (Some(fb_plan), Some(fb_digest), None)
+                }
+                (plan, media_digest, Some((fed, kv_rows, cached_lag))) => {
+                    prompt_rows = kv_rows.saturating_add(n - fed);
+                    max_tokens = crate::engine::token_budget(
+                        gen_config.max_tokens,
+                        max_seq_len,
+                        prompt_rows,
+                    );
+                    (plan, media_digest, Some((fed, kv_rows, cached_lag)))
+                }
+                other => other,
+            };
+
+            let can_split = n > 1
+                && self.gdn_prefix_cache.is_some()
+                && (plan.is_none() || self.qwen35_is_text_token(prompt_tokens[n - 1]));
+
+            tracing::info!(
+                phase = "prefill_start",
+                backend = "qwen35",
+                prompt_tokens = n,
+                prompt_rows = prompt_rows,
+                cache_hit_tokens = hit.map_or(0, |(fed, _, _)| fed),
+            );
+            let t0 = std::time::Instant::now();
             let (mut logits, rope_lag) = if let Some((fed, kv_rows, cached_lag)) = hit {
                 let start_rope = kv_rows.saturating_sub(cached_lag);
                 let out = if can_split {

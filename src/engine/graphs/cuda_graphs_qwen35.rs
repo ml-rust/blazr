@@ -30,6 +30,7 @@ use boostr::{CudaClient, CudaRuntime, Runtime, Tensor};
 use super::graph_session::Qwen35GraphSession;
 use crate::engine::executor::Executor;
 use crate::engine::types::{FinishReason, GeneratedToken};
+use crate::engine::vision_tower::NO_TOWER_ERROR;
 use crate::tokenizer::TokenTextStream;
 
 /// The one lane a `qwen35` graph session decodes in.
@@ -262,11 +263,13 @@ impl Executor<CudaRuntime> {
     /// Reset the session caches, prefill `input` or `plan`, and set the
     /// decode position and scalars for the first replay. Returns the prefill
     /// logits.
+    #[allow(clippy::too_many_arguments)]
     fn qwen35_session_prefill(
         &self,
         client: &CudaClient,
         session: &mut Qwen35GraphSession,
         prompt_tokens: &[u32],
+        images: &[Vec<u8>],
         input: &Tensor<CudaRuntime>,
         plan: Option<&Qwen35PromptPlan<CudaRuntime>>,
         media_digest: Option<[u8; 32]>,
@@ -282,15 +285,45 @@ impl Executor<CudaRuntime> {
             &mut session.kv_cache,
             &mut session.gdn_state,
         )?;
-        let (logits, rope_lag) = self.qwen35_prefill_and_snapshot(
-            prompt_tokens,
-            input,
-            plan,
-            media_digest,
-            &mut session.kv_cache,
-            &mut session.gdn_state,
-            hit,
-        )?;
+        if hit.is_some_and(|(fed, kv_rows, _)| {
+            kv_rows
+                .checked_add(prompt_tokens.len() - fed)
+                .is_none_or(|r| r > session.capacity)
+        }) {
+            return Err(anyhow!(
+                "restored prefix prompt exceeds the graph capacity of {}",
+                session.capacity
+            ));
+        }
+        let (logits, rope_lag) = if plan.is_none() && media_digest.is_some() && hit.is_none() {
+            let (fb_plan, fb_digest) = self.qwen35_image_plan(prompt_tokens, images)?;
+            let fb_rows = fb_plan.seq_len();
+            if fb_rows > session.capacity {
+                return Err(anyhow!(
+                    "prompt of {fb_rows} rows exceeds the graph capacity of {}",
+                    session.capacity
+                ));
+            }
+            self.qwen35_prefill_and_snapshot(
+                prompt_tokens,
+                input,
+                Some(&fb_plan),
+                Some(fb_digest),
+                &mut session.kv_cache,
+                &mut session.gdn_state,
+                None,
+            )?
+        } else {
+            self.qwen35_prefill_and_snapshot(
+                prompt_tokens,
+                input,
+                plan,
+                media_digest,
+                &mut session.kv_cache,
+                &mut session.gdn_state,
+                hit,
+            )?
+        };
         let seq_len = session.kv_cache.seq_len();
         let rope_pos = seq_len.saturating_sub(rope_lag);
         Self::qwen35_write_scalars(
@@ -503,31 +536,49 @@ impl Executor<CudaRuntime> {
         stream! {
             let max_seq_len = self.config().max_seq_len();
             let graph_capacity = self.num_ctx().min(max_seq_len);
-            let (plan, media_digest) = if images.is_empty() {
-                (None, None)
+            let reuse = guard.as_ref().is_some_and(|s| s.capacity == graph_capacity);
+            let (plan, media_digest, prompt_rows) = if images.is_empty() {
+                (None, None, prompt_tokens.len())
             } else {
-                let (p, d) = self.qwen35_image_plan(prompt_tokens, images)?;
-                (Some(p), Some(d))
+                let digest = self
+                    .vision_tower
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("{NO_TOWER_ERROR}"))?
+                    .media_digest_for_raw(images);
+                if reuse {
+                    if let Some((fed, kv_rows, _)) =
+                        self.has_gdn_prefix_hit(prompt_tokens, Some(digest))
+                    {
+                        (
+                            None,
+                            Some(digest),
+                            kv_rows.saturating_add(prompt_tokens.len() - fed),
+                        )
+                    } else {
+                        let (p, d) = self.qwen35_image_plan(prompt_tokens, images)?;
+                        let rows = p.seq_len();
+                        (Some(p), Some(d), rows)
+                    }
+                } else {
+                    let (p, d) = self.qwen35_image_plan(prompt_tokens, images)?;
+                    let rows = p.seq_len();
+                    (Some(p), Some(d), rows)
+                }
             };
-            let prompt_rows = plan.as_ref().map_or(prompt_tokens.len(), Qwen35PromptPlan::seq_len);
             if prompt_rows > graph_capacity {
                 yield Err(anyhow!(
                     "prompt of {prompt_rows} rows exceeds the graph capacity of {graph_capacity}"
                 ));
                 return;
             }
-            let max_tokens = gen_config.max_tokens.min(
-                graph_capacity.saturating_sub(prompt_rows)
-            );
 
             let input = self.create_input_tensor(prompt_tokens)?;
             let client = CudaRt::default_client(self.device());
 
-            let reuse = guard.as_ref().is_some_and(|s| s.capacity == graph_capacity);
             let (session, prefill_logits) = if reuse {
                 let session = guard.as_mut()
                     .ok_or_else(|| anyhow!("qwen35 graph session missing after reuse check"))?;
-                let logits = self.qwen35_session_prefill(&client, session, prompt_tokens, &input, plan.as_ref(), media_digest)?;
+                let logits = self.qwen35_session_prefill(&client, session, prompt_tokens, images, &input, plan.as_ref(), media_digest)?;
                 (session, logits)
             } else {
                 *guard = None;
@@ -542,6 +593,9 @@ impl Executor<CudaRuntime> {
                 (guard.insert(session), logits)
             };
             drop(plan);
+            let max_tokens = gen_config.max_tokens.min(
+                graph_capacity.saturating_sub(session.kv_cache.seq_len())
+            );
             let decode_graph = &mut session.decode;
 
             let mut text = TokenTextStream::new(self.tokenizer(), prompt_tokens);

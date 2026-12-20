@@ -134,20 +134,44 @@ where
                 }
                 return;
             }
-            let (plan, media_digest) = self.qwen35_image_plan(prompt_tokens, images)?;
+            let media_digest = self
+                .vision_tower
+                .as_ref()
+                .ok_or_else(|| anyhow!("{NO_TOWER_ERROR}"))?
+                .media_digest_for_raw(images);
             let max_seq_len = self.config.max_seq_len();
+            let (plan, media_digest, prompt_rows) =
+                if let Some((fed, kv_rows, _)) =
+                    self.has_gdn_prefix_hit(prompt_tokens, Some(media_digest))
+                {
+                    (
+                        None,
+                        media_digest,
+                        kv_rows.saturating_add(prompt_tokens.len() - fed),
+                    )
+                } else {
+                    let (p, d) = self.qwen35_image_plan(prompt_tokens, images)?;
+                    let rows = p.seq_len();
+                    (Some(p), d, rows)
+                };
             let max_tokens =
-                crate::engine::token_budget(gen_config.max_tokens, max_seq_len, plan.seq_len());
+                crate::engine::token_budget(gen_config.max_tokens, max_seq_len, prompt_rows);
             let input = self.create_input_tensor(prompt_tokens)?;
             let sampler = self.sampler_state(prompt_tokens, gen_config)?;
             let setup = DecodeSetup {
                 input,
                 max_tokens,
                 sampler,
-                plan: Some(plan),
+                plan,
                 media_digest: Some(media_digest),
             };
-            let inner = self.generate_qwen35(prompt_tokens, gen_config, setup, cancel);
+            let inner = self.generate_qwen35_with_fallback(
+                prompt_tokens,
+                gen_config,
+                setup,
+                Some(|| self.qwen35_image_plan(prompt_tokens, images)),
+                cancel,
+            );
             for await item in inner {
                 yield item;
             }

@@ -12,6 +12,8 @@ preview on crates.io that shares no code with it.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-20
+
 ### Breaking
 
 - Default repeat penalty is now 1.0 instead of 1.1, so callers wanting the previous repetition suppression must pass 1.1 explicitly.
@@ -30,6 +32,7 @@ preview on crates.io that shares no code with it.
 
 ### Changed
 
+- Requires boostr 0.15, voxr 0.13, and voxr-narrate 0.13.
 - Prefix caching is enabled by default when paged attention is active.
 - Server logs record the exact reason at debug level when CUDA graph mode falls back to eager decoding.
 - API key comparison uses a standalone constant-time comparison crate and unused dependencies are removed.

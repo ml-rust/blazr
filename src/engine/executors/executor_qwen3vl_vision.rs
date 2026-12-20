@@ -47,7 +47,7 @@ where
 {
     /// Returns the inner [`Llama`] when a vision tower is loaded and the
     /// model configures M-RoPE `rope_sections`.
-    pub(super) fn qwen3vl_mrope_llama(&self) -> Option<&Llama<R>> {
+    pub(in crate::engine) fn qwen3vl_mrope_llama(&self) -> Option<&Llama<R>> {
         self.vision_tower.as_ref()?;
         let LoadedModel::Llama(llama) = self.model().ok()? else {
             return None;
@@ -65,7 +65,7 @@ where
     /// digest for KV prefix caching.
     ///
     /// Checks the vision embedding cache before decoding/resizing any image.
-    pub(super) fn qwen3vl_image_plan(
+    pub(in crate::engine) fn qwen3vl_image_plan(
         &self,
         llama: &Llama<R>,
         prompt_tokens: &[u32],
@@ -153,7 +153,7 @@ where
     /// Rejects entries with `fed == 0`, non-text suffix tokens, or expanded row
     /// count (`kv_rows + (prompt_tokens.len() - fed)`) exceeding `max_seq_len`.
     /// Returns `Some((fed_tokens, kv_rows, rope_lag))` on a hit.
-    fn peek_qwen3vl_prefix(
+    pub(in crate::engine) fn peek_qwen3vl_prefix(
         &self,
         prompt_tokens: &[u32],
         media_digest: [u8; 32],
@@ -169,7 +169,7 @@ where
     /// markers, or whose expanded row count exceeds `max_seq_len`. Returns
     /// `Some((fed_tokens, kv_rows, rope_lag))` on a hit, or `None` on a miss or
     /// when disabled.
-    fn restore_qwen3vl_prefix(
+    pub(in crate::engine) fn restore_qwen3vl_prefix(
         &self,
         prompt_tokens: &[u32],
         media_digest: [u8; 32],
@@ -187,7 +187,7 @@ where
 
     /// Snapshot batch-1 `kv_cache` at exact `(prompt_tokens, media_digest)` into
     /// `self.qwen3vl_prefix_cache`.
-    fn store_qwen3vl_prefix(
+    pub(in crate::engine) fn store_qwen3vl_prefix(
         &self,
         prompt_tokens: &[u32],
         media_digest: [u8; 32],
@@ -230,7 +230,7 @@ where
 
     /// Prefill pure text tokens through `llama.forward_embed` with `[p, p, p, 0]`
     /// IMROPE positions starting at `start_rope_pos` and no DeepStack features.
-    fn prefill_qwen3vl_text_tokens(
+    pub(in crate::engine) fn prefill_qwen3vl_text_tokens(
         &self,
         llama: &Llama<R>,
         client: &R::Client,

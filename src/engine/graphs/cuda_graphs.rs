@@ -14,6 +14,7 @@ use boostr::autograd::Var;
 use boostr::inference::decode_graph::{DeviceScalars, PagedDecodeGraph};
 use boostr::inference::kv_cache::LayeredPagedKvCache;
 use boostr::inference::memory::{BlockTable, CpuBlockAllocator};
+use boostr::model::LoadedModel;
 use boostr::tensor::Tensor;
 use boostr::{CudaRuntime, Runtime};
 
@@ -46,6 +47,14 @@ impl Executor<CudaRuntime> {
                 .try_generate_with_graphs_qwen35(prompt_tokens, &[], gen_config)
                 .map(StreamExt::boxed_local);
         }
+        if model.supports_mrope_graph_mode() {
+            if !matches!(model, LoadedModel::Llama(_)) {
+                return None;
+            }
+            return self
+                .try_generate_with_graphs_qwen3vl(prompt_tokens, &[], gen_config)
+                .map(StreamExt::boxed_local);
+        }
         if model.supports_hybrid_rows() || model.needs_ssm_state() {
             return None;
         }
@@ -75,11 +84,20 @@ impl Executor<CudaRuntime> {
             return None;
         }
         let model = self.model().ok()?;
-        if !model.needs_gdn_state() || !model.supports_gdn_graph_mode() {
-            return None;
+        if model.needs_gdn_state() {
+            if !model.supports_gdn_graph_mode() {
+                return None;
+            }
+            return self
+                .try_generate_with_graphs_qwen35(prompt_tokens, images, gen_config)
+                .map(StreamExt::boxed_local);
         }
-        self.try_generate_with_graphs_qwen35(prompt_tokens, images, gen_config)
-            .map(StreamExt::boxed_local)
+        if model.supports_mrope_graph_mode() && self.qwen3vl_mrope_llama().is_some() {
+            return self
+                .try_generate_with_graphs_qwen3vl(prompt_tokens, images, gen_config)
+                .map(StreamExt::boxed_local);
+        }
+        None
     }
 
     fn llama_graph_stream<'a>(
@@ -195,6 +213,20 @@ impl Executor<CudaRuntime> {
                 }
                 return;
             }
+            if model.supports_mrope_graph_mode() {
+                if !matches!(model, LoadedModel::Llama(_)) {
+                    yield Err(anyhow!(
+                        "IMROPE CUDA graph mode requires a Llama model; the loaded model is {}",
+                        model.model_type()
+                    ));
+                    return;
+                }
+                let inner = self.generate_with_graphs_qwen3vl(prompt_tokens, &[], gen_config);
+                for await item in inner {
+                    yield item;
+                }
+                return;
+            }
             // The captured step is the Llama layer stack: a hybrid, MLA or
             // Mamba model has no graph-mode forward.
             if model.supports_hybrid_rows() || model.needs_ssm_state() {
@@ -243,21 +275,32 @@ impl Executor<CudaRuntime> {
                 return;
             }
             let model = self.model()?;
-            if !model.needs_gdn_state() {
-                yield Err(anyhow!(
-                    "image input needs a qwen35 model; the loaded model is {}",
-                    model.model_type()
-                ));
+            if model.needs_gdn_state() {
+                if !model.supports_gdn_graph_mode() {
+                    yield Err(crate::engine::qwen35_unsupported("CUDA graph", None, Some("run without --graphs")));
+                    return;
+                }
+                let inner = self.generate_with_graphs_qwen35(prompt_tokens, images, gen_config);
+                for await item in inner {
+                    yield item;
+                }
                 return;
             }
-            if !model.supports_gdn_graph_mode() {
-                yield Err(crate::engine::qwen35_unsupported("CUDA graph", None, Some("run without --graphs")));
+            if model.supports_mrope_graph_mode() && matches!(model, LoadedModel::Llama(_)) {
+                if self.qwen3vl_mrope_llama().is_none() {
+                    yield Err(anyhow!("{}", crate::engine::vision_tower::NO_TOWER_ERROR));
+                    return;
+                }
+                let inner = self.generate_with_graphs_qwen3vl(prompt_tokens, images, gen_config);
+                for await item in inner {
+                    yield item;
+                }
                 return;
             }
-            let inner = self.generate_with_graphs_qwen35(prompt_tokens, images, gen_config);
-            for await item in inner {
-                yield item;
-            }
+            yield Err(anyhow!(
+                "image input needs a qwen35 or qwen3vl model; the loaded model is {}",
+                model.model_type()
+            ));
         }
     }
 

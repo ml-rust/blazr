@@ -156,6 +156,7 @@ where
             is_images,
             model.needs_gdn_state(),
             model.supports_gdn_graph_mode(),
+            model.supports_mrope_graph_mode(),
             model.supports_hybrid_rows(),
             model.needs_ssm_state(),
         )
@@ -243,6 +244,7 @@ pub(super) fn is_cuda_graph_eligible(
     is_images: bool,
     needs_gdn_state: bool,
     supports_gdn_graph_mode: bool,
+    supports_mrope_graph_mode: bool,
     supports_hybrid_rows: bool,
     needs_ssm_state: bool,
 ) -> bool {
@@ -258,6 +260,7 @@ pub(super) fn is_cuda_graph_eligible(
         return false;
     }
     let model_ok = (needs_gdn_state && supports_gdn_graph_mode)
+        || supports_mrope_graph_mode
         || (!needs_gdn_state && !supports_hybrid_rows && !needs_ssm_state);
     if !model_ok {
         return false;
@@ -266,7 +269,7 @@ pub(super) fn is_cuda_graph_eligible(
         return true;
     }
     if is_images {
-        return needs_gdn_state && supports_gdn_graph_mode;
+        return (needs_gdn_state && supports_gdn_graph_mode) || supports_mrope_graph_mode;
     }
     false
 }
@@ -333,15 +336,22 @@ mod tests {
         let cfg = graph_ready_gen();
         // Llama text.
         assert!(is_cuda_graph_eligible(
-            true, 1, false, &cfg, true, false, false, false, false, false
+            true, 1, false, &cfg, true, false, false, false, false, false, false
         ));
         // Qwen3.5 text with graph mode.
         assert!(is_cuda_graph_eligible(
-            true, 1, false, &cfg, true, false, true, true, false, false
+            true, 1, false, &cfg, true, false, true, true, false, false, false
         ));
         // Qwen3.5 images without paged attention.
         assert!(is_cuda_graph_eligible(
-            true, 1, false, &cfg, false, true, true, true, false, false
+            true, 1, false, &cfg, false, true, true, true, false, false, false
+        ));
+        // Qwen3-VL IMROPE text and images without paged attention.
+        assert!(is_cuda_graph_eligible(
+            true, 1, false, &cfg, true, false, false, false, true, false, false
+        ));
+        assert!(is_cuda_graph_eligible(
+            true, 1, false, &cfg, false, true, false, false, true, false, false
         ));
     }
 
@@ -350,30 +360,33 @@ mod tests {
         let cfg = graph_ready_gen();
         // Graphs disabled, batch > 1, paged attention on.
         assert!(!is_cuda_graph_eligible(
-            false, 1, false, &cfg, true, false, false, false, false, false
+            false, 1, false, &cfg, true, false, false, false, false, false, false
         ));
         assert!(!is_cuda_graph_eligible(
-            true, 2, false, &cfg, true, false, false, false, false, false
+            true, 2, false, &cfg, true, false, false, false, false, false, false
         ));
         assert!(!is_cuda_graph_eligible(
-            true, 1, true, &cfg, true, false, false, false, false, false
+            true, 1, true, &cfg, true, false, false, false, false, false, false
         ));
         // Unsupported model families.
         assert!(!is_cuda_graph_eligible(
-            true, 1, false, &cfg, true, false, true, false, false, false
+            true, 1, false, &cfg, true, false, true, false, false, false, false
         ));
         assert!(!is_cuda_graph_eligible(
-            true, 1, false, &cfg, true, false, false, false, true, false
+            true, 1, false, &cfg, true, false, false, false, false, true, false
         ));
         assert!(!is_cuda_graph_eligible(
-            true, 1, false, &cfg, true, false, false, false, false, true
+            true, 1, false, &cfg, true, false, false, false, false, false, true
         ));
-        // Multimodal never eligible; Llama images never eligible.
+        // Multimodal never eligible; plain Llama images never eligible.
         assert!(!is_cuda_graph_eligible(
-            true, 1, false, &cfg, false, false, true, true, false, false
+            true, 1, false, &cfg, false, false, true, true, false, false, false
         ));
         assert!(!is_cuda_graph_eligible(
-            true, 1, false, &cfg, false, true, false, false, false, false
+            true, 1, false, &cfg, false, false, false, false, true, false, false
+        ));
+        assert!(!is_cuda_graph_eligible(
+            true, 1, false, &cfg, false, true, false, false, false, false, false
         ));
         // Non-greedy, penalties, logprobs, logit bias.
         let mut non_greedy = cfg.clone();
@@ -388,27 +401,28 @@ mod tests {
             false,
             false,
             false,
+            false,
             false
         ));
         let mut penalized = cfg.clone();
         penalized.repeat_penalty = 1.1;
         assert!(!is_cuda_graph_eligible(
-            true, 1, false, &penalized, true, false, false, false, false, false
+            true, 1, false, &penalized, true, false, false, false, false, false, false
         ));
         let mut logprobs = cfg.clone();
         logprobs.logprobs = true;
         assert!(!is_cuda_graph_eligible(
-            true, 1, false, &logprobs, true, false, false, false, false, false
+            true, 1, false, &logprobs, true, false, false, false, false, false, false
         ));
         let mut with_stop = cfg.clone();
         with_stop.stop_sequences.push("STOP".to_string());
         assert!(is_cuda_graph_eligible(
-            true, 1, false, &with_stop, true, false, false, false, false, false
+            true, 1, false, &with_stop, true, false, false, false, false, false, false
         ));
         let mut with_bias = cfg;
         with_bias.logit_bias.insert(42, 1.0);
         assert!(!is_cuda_graph_eligible(
-            true, 1, false, &with_bias, true, false, false, false, false, false
+            true, 1, false, &with_bias, true, false, false, false, false, false, false
         ));
     }
 }

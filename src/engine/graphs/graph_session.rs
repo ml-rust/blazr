@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 
 use boostr::autograd::Var;
 use boostr::inference::decode_graph::{
-    argmax_to_buf, DecodeGraph, DeviceScalars, Qwen35DecodeGraph,
+    argmax_to_buf, DecodeGraph, DeviceScalars, MropeDecodeGraph, Qwen35DecodeGraph,
 };
 use boostr::inference::{LayeredGdnState, LayeredKvCache};
 use boostr::{CudaRuntime, Runtime, Tensor};
@@ -46,6 +46,18 @@ pub struct Qwen35GraphSession {
     /// In-place GDN state for the GDN layers.
     pub gdn_state: LayeredGdnState<CudaRuntime>,
     /// Capacity both caches and the graph were built for.
+    pub capacity: usize,
+}
+
+/// Captured Qwen3-VL IMROPE decode step plus the KV cache its kernels address.
+///
+/// `decode` is declared first so the graph drops before the cache it writes.
+pub struct Qwen3VlGraphSession {
+    /// The captured IMROPE graph and its stable-address replay buffers.
+    pub decode: MropeDecodeGraph,
+    /// Full-capacity KV cache the graph reads and writes.
+    pub kv_cache: LayeredKvCache<CudaRuntime>,
+    /// Capacity the cache and graph were built for.
     pub capacity: usize,
 }
 

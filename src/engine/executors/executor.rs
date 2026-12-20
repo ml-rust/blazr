@@ -133,6 +133,11 @@ pub struct Executor<R: Runtime<DType = DType>> {
     #[cfg(feature = "cuda")]
     pub(crate) qwen35_graph_session:
         tokio::sync::Mutex<Option<crate::engine::graphs::graph_session::Qwen35GraphSession>>,
+    /// Captured Qwen3-VL IMROPE decode graph and its KV cache, reused across requests.
+    /// Held for a whole graph-mode request, so such requests run one at a time.
+    #[cfg(feature = "cuda")]
+    pub(crate) qwen3vl_graph_session:
+        tokio::sync::Mutex<Option<crate::engine::graphs::graph_session::Qwen3VlGraphSession>>,
     /// Multi-lane `qwen35` decode session: batched caches, one lane table and
     /// the decode driver. The lock is taken for one admit, step or release
     /// and dropped, never held across a request's token stream.
@@ -293,6 +298,8 @@ where
             llama_graph_session: tokio::sync::Mutex::new(None),
             #[cfg(feature = "cuda")]
             qwen35_graph_session: tokio::sync::Mutex::new(None),
+            #[cfg(feature = "cuda")]
+            qwen3vl_graph_session: tokio::sync::Mutex::new(None),
             #[cfg(feature = "cuda")]
             qwen35_lane_session: tokio::sync::Mutex::new(None),
             #[cfg(feature = "cuda")]

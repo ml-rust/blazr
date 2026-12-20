@@ -25,7 +25,7 @@ pub(crate) mod test_support;
 pub use decoding::*;
 pub use executors::*;
 #[cfg(feature = "cuda")]
-pub use graphs::graph_session::{LlamaGraphSession, Qwen35GraphSession};
+pub use graphs::graph_session::{LlamaGraphSession, Qwen35GraphSession, Qwen3VlGraphSession};
 pub use lanes::*;
 pub use lifecycle::*;
 pub use lora::{AdapterSpec, LoraError, VariantInfo};

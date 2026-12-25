@@ -209,7 +209,7 @@ async fn resolve_reranker(
         None => {}
     }
 
-    let _gate = state.reranker_loads.acquire(model_name).await;
+    let gate = state.reranker_loads.acquire(model_name).await;
 
     // Re-check after acquiring the per-model gate so concurrent cold requests
     // share the first probe/load result.
@@ -233,23 +233,27 @@ async fn resolve_reranker(
     }
 
     let device = state.scheduler.device().clone();
-    let load_result = tokio::task::spawn_blocking(move || {
-        crate::loader::load_reranker_from_gguf::<ServerRuntime, _>(&resolved, device)
+    // The load keeps the gate and records its result even when the client
+    // leaves first. Else the next request would load the model again beside it.
+    let (state, name) = (Arc::clone(state), model_name.to_string());
+    let load_result = tokio::spawn(async move {
+        let _gate = gate;
+        let loaded = tokio::task::spawn_blocking(move || {
+            crate::loader::load_reranker_from_gguf::<ServerRuntime, _>(&resolved, device)
+        })
+        .await??;
+        let Some(pipeline) = loaded else {
+            state.register_reranker_absent(name).await;
+            return anyhow::Ok(None);
+        };
+        let pipeline = Arc::new(pipeline);
+        state.register_reranker(name, Arc::clone(&pipeline)).await;
+        Ok(Some(pipeline))
     })
     .await;
 
     match load_result {
-        Ok(Ok(Some(pipeline))) => {
-            let pipeline = Arc::new(pipeline);
-            state
-                .register_reranker(model_name.to_string(), Arc::clone(&pipeline))
-                .await;
-            Some(Ok(pipeline))
-        }
-        Ok(Ok(None)) => {
-            state.register_reranker_absent(model_name.to_string()).await;
-            None
-        }
+        Ok(Ok(pipeline)) => pipeline.map(Ok),
         Ok(Err(e)) => Some(Err(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("Failed to load reranker model '{}': {}", model_name, e),
@@ -354,7 +358,37 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+
     use super::*;
+
+    /// The client of a cold request leaves during the load. The load still
+    /// records its result, so the next request does not load again.
+    #[tokio::test]
+    async fn a_reranker_load_outlives_its_client() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // A GGUF with no tensors: it has no classifier head.
+        let mut gguf = b"GGUF".to_vec();
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&[0; 16]);
+        std::fs::write(dir.path().join("r.gguf"), gguf)?;
+        let state = Arc::new(crate::server::handlers::test_state(dir.path()));
+
+        // One poll takes the request to its first wait, the load. A timeout would
+        // race the load.
+        let mut request = Box::pin(resolve_reranker(&state, "r.gguf"));
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(request.as_mut().poll(cx).is_pending())
+        });
+        assert!(waits.await, "the request did not wait for the load");
+        drop(request);
+        drop(state.reranker_loads.acquire("r.gguf").await);
+        assert!(
+            matches!(state.reranker("r.gguf").await, Some(None)),
+            "the load lost its result"
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_rerank_document_text() {

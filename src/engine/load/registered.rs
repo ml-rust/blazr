@@ -2,7 +2,8 @@
 //! off the async executor, registered whole or not at all.
 //!
 //! A load and its registration run together on a blocking thread, and
-//! that thread holds the name's [`LoadGate`] to the end. A request that
+//! that thread holds the name's [`LoadGate`](super::gate::LoadGate) to the
+//! end. A request that
 //! stops waiting leaves the load to finish and register, so the next
 //! request finds the model loaded and loads nothing again. A load that
 //! fails or panics registers nothing.
@@ -16,7 +17,6 @@ use anyhow::{anyhow, Result};
 use boostr::{DType, Runtime};
 
 use super::blocking::{has_blocking_pool, run_blocking, BlockingStopped};
-use super::gate::LoadGate;
 use crate::engine::lora::eviction;
 use crate::engine::scheduler::{residents, ModelEntry};
 use crate::engine::{Executor, ModelNotFound, Scheduler};
@@ -134,10 +134,11 @@ impl<R: Runtime<DType = DType>> Scheduler<R> {
     /// model's path when `name` is not loaded. One load of `name` runs at
     /// a time: a caller that finds one in flight waits, then gets the
     /// executor it registered. A name for the weights of a loaded model gets
-    /// that model's executor and loads nothing. LRU bases are evicted before
-    /// the load, to free the device, and again at registration, for loads of
-    /// other models that finished meanwhile. Each eviction frees its memory
-    /// before the next step runs.
+    /// that model's executor and loads nothing. Loads of different models run
+    /// one after the other: two at once would hold more than `max_loaded` models
+    /// on the device. LRU bases are evicted before the load, to free the device,
+    /// and again at registration, for models registered in another way
+    /// meanwhile. Each eviction frees its memory before the next step runs.
     ///
     /// # Errors
     ///
@@ -158,13 +159,19 @@ impl<R: Runtime<DType = DType>> Scheduler<R> {
             .await
             .map_err(|e| anyhow!("model '{name}': the model lookup stopped: {e}"))?
             .ok_or_else(|| ModelNotFound::new(name))?;
+        let turn = Arc::clone(&self.device_turn).lock_owned().await;
+        // A load before this one can have registered the same weights under
+        // another name.
+        if let Some(executor) = self.served_copy(name).await {
+            return Ok(executor);
+        }
         let evicted = make_room(&mut *self.models.write().await, self.max_loaded);
         release(evicted).await;
 
         let key = name.to_string();
         let max_loaded = self.max_loaded;
         self.run_registered(
-            gate,
+            (turn, gate),
             move || load(&path).map(|executor| (executor, path)),
             move |(executor, path), models, evicted| {
                 evicted.extend(make_room(models, max_loaded));
@@ -190,8 +197,9 @@ impl<R: Runtime<DType = DType>> Scheduler<R> {
     }
 
     /// Run `work`, then `register` its value into the loaded models under
-    /// the models lock, both on a blocking thread that holds `gate` until
-    /// both end. A caller that stops waiting leaves both to finish. A
+    /// the models lock, both on a blocking thread that holds the locks in
+    /// `gate` until both end. A caller that stops waiting leaves both to
+    /// finish. A
     /// `work` error or panic skips `register`. The entries `register` puts in
     /// its last argument drop after the lock is released.
     ///
@@ -205,7 +213,7 @@ impl<R: Runtime<DType = DType>> Scheduler<R> {
     /// The error of `work`, or `stopped` over a panic in `work`.
     pub(crate) async fn run_registered<T, O, E>(
         &self,
-        gate: LoadGate,
+        gate: impl Send + 'static,
         work: impl FnOnce() -> Result<T, E> + Send + 'static,
         register: impl FnOnce(T, &mut Models<R>, &mut Vec<ModelEntry<R>>) -> O + Send + 'static,
         stopped: impl FnOnce(BlockingStopped) -> E,
@@ -395,6 +403,54 @@ mod tests {
             .set_keep_alive("q.gguf", Some(Duration::ZERO))
             .await;
         assert!(!scheduler.is_loaded(&spelled).await);
+    }
+
+    /// Loads of different models that race, on a device sized for one model:
+    /// each starts after the one before it ended, and every request is served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn racing_loads_of_two_models_run_one_after_the_other() {
+        let (_dir, scheduler) = scheduler_with_m();
+        std::fs::create_dir(scheduler.model_dir().join("n")).expect("mkdir");
+        let loading = Arc::new(AtomicUsize::new(0));
+        let beside = Arc::new(AtomicUsize::new(0));
+        let load = || {
+            let (loading, beside) = (Arc::clone(&loading), Arc::clone(&beside));
+            move |_: &Path| {
+                beside.fetch_add(loading.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
+                std::thread::sleep(LOAD / 4);
+                loading.fetch_sub(1, Ordering::SeqCst);
+                tiny_executor()
+            }
+        };
+        let request = |name: &'static str| {
+            let load = load();
+            async { scheduler.load_base(name, load).await.map(drop) }
+        };
+        let (a, b, c, d) = tokio::join!(request("m"), request("n"), request("m"), request("n"));
+        for served in [a, b, c, d] {
+            assert!(served.is_ok(), "{:?}", served.err());
+        }
+        assert_eq!(
+            beside.load(Ordering::SeqCst),
+            0,
+            "a load began beside another"
+        );
+    }
+
+    /// Two names of one weights file that race load it once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn racing_loads_under_two_names_of_one_file_load_it_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("q.gguf"), b"").expect("write");
+        let scheduler = Scheduler::<CpuRuntime>::new(dir.path().to_path_buf(), CpuDevice::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (a, b) = tokio::join!(
+            scheduler.load_base("q", slow_load(&runs)),
+            scheduler.load_base("q.gguf", slow_load(&runs)),
+        );
+        let (a, b) = (a.expect("first"), b.expect("second"));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&a, &b), "both share the one executor");
     }
 
     /// An eviction drops its entry off the models lock: the drop reads the lock.

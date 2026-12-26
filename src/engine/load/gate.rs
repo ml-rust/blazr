@@ -1,6 +1,7 @@
 //! One load at a time per model name. A request that finds a load of its
 //! model in flight waits for it, then finds the model loaded, so two
-//! requests that race load it once. Loads of other models run alongside.
+//! requests that race load it once. Other names pass: a base model load then
+//! takes the scheduler's device turn, and a LoRA variant build runs alongside.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

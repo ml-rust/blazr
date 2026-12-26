@@ -31,6 +31,7 @@ preview on crates.io that shares no code with it.
 - Tool calls in the `<function=...>` spelling give each argument the type its tool declares, so a text argument such as `12345` stays text.
 - The Anthropic Messages route reports `stop_reason` `stop_sequence` when a stop sequence ends the reply, and names that sequence.
 - `/v1/models` leaves out a directory without a `config.json` whose weights are not a text model. It listed them, and requests for them failed.
+- Requests for different models that arrive together now load one model at a time, respecting the loaded model limit.
 
 ## [0.9.0] - 2026-12-20
 

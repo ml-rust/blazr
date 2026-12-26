@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 
 use crate::config::{DtypeRequest, InferenceOverlay, VisionOverrides, DEFAULT_NUM_CTX};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use boostr::model::ModelClient;
 use boostr::ops::TensorOps;
@@ -91,6 +91,9 @@ pub struct Scheduler<R: Runtime<DType = DType>> {
     pub(crate) models: Arc<RwLock<Models<R>>>,
     /// One load at a time per model or variant name.
     pub(crate) gates: LoadGates,
+    /// The device's turn to load a base model. One load holds it at a time, so
+    /// each makes room among the models the loads before it registered.
+    pub(crate) device_turn: Arc<AsyncMutex<()>>,
     /// Maximum number of loaded models
     pub(crate) max_loaded: usize,
     /// Model directory for discovery
@@ -147,6 +150,7 @@ where
         Self {
             models: Arc::new(RwLock::new(HashMap::new())),
             gates: LoadGates::default(),
+            device_turn: Arc::default(),
             max_loaded: 1, // Default to single model
             model_dir,
             operator_names: OperatorNames::default(),

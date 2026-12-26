@@ -12,6 +12,10 @@ preview on crates.io that shares no code with it.
 
 ## [Unreleased]
 
+### Fixed
+
+- Requests for different models that arrive together load one model at a time. Before, both loaded side by side and the device held more than `max_loaded` models.
+
 ## [0.9.0] - 2026-12-20
 
 ### Breaking

@@ -364,6 +364,11 @@ where
         self.operator_names.resolve(&self.model_dir, model_name)
     }
 
+    /// Wait until no load of `model_name` is in flight.
+    pub async fn wait_for_load(&self, model_name: &str) {
+        drop(self.gates.acquire(model_name).await);
+    }
+
     /// Set the keep-alive duration for a model.
     /// `None` means forever. `Some(Duration::ZERO)` means unload immediately,
     /// a base model's LoRA variants first. A [`Self::pinned`] scheduler

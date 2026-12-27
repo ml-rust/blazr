@@ -20,24 +20,15 @@ use crate::server::streaming::StreamToken;
 
 /// The Anthropic `stop_reason` and `stop_sequence` for a finish reason.
 ///
-/// A matched stop sequence gives `stop_sequence`. The generator does not
-/// report which sequence matched, so the sequence is named only when the
-/// request gave exactly one.
+/// `matched` is the stop sequence that ended the reply.
 pub(super) fn stop_fields(
     reason: FinishReason,
-    stop_sequences: &[String],
+    matched: Option<String>,
 ) -> (&'static str, Option<String>) {
     match reason {
         FinishReason::Length => ("max_tokens", None),
         FinishReason::Eos => ("end_turn", None),
-        FinishReason::Stop => {
-            let mut given = stop_sequences.iter().filter(|s| !s.is_empty());
-            let only = match (given.next(), given.next()) {
-                (Some(one), None) => Some(one.clone()),
-                _ => None,
-            };
-            ("stop_sequence", only)
-        }
+        FinishReason::Stop => ("stop_sequence", matched),
     }
 }
 
@@ -48,7 +39,6 @@ struct EventBuilder {
     input_tokens: usize,
     output_tokens: usize,
     reasoning: Option<ReasoningParser>,
-    stop_sequences: Vec<String>,
     thinking_index: Option<usize>,
     text_index: Option<usize>,
     next_index: usize,
@@ -60,7 +50,6 @@ impl EventBuilder {
         model: String,
         input_tokens: usize,
         reasoning: Option<ReasoningParser>,
-        stop_sequences: Vec<String>,
     ) -> Self {
         Self {
             id,
@@ -68,7 +57,6 @@ impl EventBuilder {
             input_tokens,
             output_tokens: 0,
             reasoning,
-            stop_sequences,
             thinking_index: None,
             text_index: None,
             next_index: 0,
@@ -176,12 +164,13 @@ impl EventBuilder {
     fn finish(
         &mut self,
         reason: Option<FinishReason>,
+        matched: Option<String>,
         usage: Option<StreamUsage>,
     ) -> Vec<(&'static str, Value)> {
         let output_tokens = usage.map_or(self.output_tokens, |u| u.completion_tokens);
         let (stop_reason, stop_sequence) = match reason {
             Some(reason) => {
-                let (name, sequence) = stop_fields(reason, &self.stop_sequences);
+                let (name, sequence) = stop_fields(reason, matched);
                 (Some(name), sequence)
             }
             None => (None, None),
@@ -240,10 +229,9 @@ pub(in crate::server) fn create_message_stream(
     input_tokens: usize,
     tokens: Pin<Box<dyn Stream<Item = StreamToken> + Send>>,
     reasoning: Option<ReasoningParser>,
-    stop_sequences: Vec<String>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let stream = async_stream::stream! {
-        let mut builder = EventBuilder::new(id, model, input_tokens, reasoning, stop_sequences);
+        let mut builder = EventBuilder::new(id, model, input_tokens, reasoning);
         let mut tokens = tokens;
 
         let (name, payload) = builder.start();
@@ -252,6 +240,7 @@ pub(in crate::server) fn create_message_stream(
         }
 
         let mut reason = None;
+        let mut matched = None;
         let mut usage = None;
         while let Some(token) = tokens.next().await {
             if let Some(ref err) = token.error {
@@ -263,6 +252,7 @@ pub(in crate::server) fn create_message_stream(
             }
             reason = token.finish_reason;
             usage = token.usage;
+            matched.clone_from(&token.stop_sequence);
             for (name, payload) in builder.feed(&token) {
                 if let Some(event) = sse(name, &payload) {
                     yield Ok(event);
@@ -273,7 +263,7 @@ pub(in crate::server) fn create_message_stream(
             }
         }
 
-        for (name, payload) in builder.finish(reason, usage) {
+        for (name, payload) in builder.finish(reason, matched, usage) {
             if let Some(event) = sse(name, &payload) {
                 yield Ok(event);
             }
@@ -299,8 +289,7 @@ mod tests {
     /// A reply with no reasoning opens one text block and closes it.
     #[test]
     fn test_text_only_block_sequence() {
-        let mut builder =
-            EventBuilder::new("msg_1".into(), "m".into(), 7, None, vec!["END".into()]);
+        let mut builder = EventBuilder::new("msg_1".into(), "m".into(), 7, None);
         assert_eq!(builder.start().0, "message_start");
         let first = builder.feed(&token("Hello", None));
         assert_eq!(
@@ -311,7 +300,7 @@ mod tests {
         let second = builder.feed(&token(" there", None));
         assert_eq!(names(&second), ["content_block_delta"]);
         assert_eq!(second[0].1["delta"]["text"], " there");
-        let end = builder.finish(Some(FinishReason::Stop), None);
+        let end = builder.finish(Some(FinishReason::Stop), Some("END".into()), None);
         assert_eq!(
             names(&end),
             ["content_block_stop", "message_delta", "message_stop"]
@@ -321,22 +310,16 @@ mod tests {
         assert_eq!(end[1].1["usage"]["output_tokens"], 2);
     }
 
-    /// A stop sequence is named only when the request gave exactly one.
     #[test]
-    fn stop_fields_name_the_sequence_only_when_it_is_known() {
-        let one = vec![String::new(), "END".to_string()];
-        let two = vec!["END".to_string(), "STOP".to_string()];
+    fn stop_fields_name_the_matched_sequence() {
+        let end = || Some("END".to_string());
         assert_eq!(
-            stop_fields(FinishReason::Stop, &one),
-            ("stop_sequence", Some("END".to_string()))
+            stop_fields(FinishReason::Stop, end()),
+            ("stop_sequence", end())
         );
+        assert_eq!(stop_fields(FinishReason::Eos, None), ("end_turn", None));
         assert_eq!(
-            stop_fields(FinishReason::Stop, &two),
-            ("stop_sequence", None)
-        );
-        assert_eq!(stop_fields(FinishReason::Eos, &one), ("end_turn", None));
-        assert_eq!(
-            stop_fields(FinishReason::Length, &one),
+            stop_fields(FinishReason::Length, None),
             ("max_tokens", None)
         );
     }
@@ -345,9 +328,9 @@ mod tests {
     /// tokens send no item but still count.
     #[test]
     fn output_tokens_come_from_the_final_item_counts() {
-        let mut builder = EventBuilder::new("msg_5".into(), "m".into(), 7, None, Vec::new());
+        let mut builder = EventBuilder::new("msg_5".into(), "m".into(), 7, None);
         builder.feed(&token("Hello", Some(FinishReason::Stop)));
-        let end = builder.finish(Some(FinishReason::Stop), Some(StreamUsage::new(7, 4)));
+        let end = builder.finish(Some(FinishReason::Stop), None, Some(StreamUsage::new(7, 4)));
         assert_eq!(end[1].1["usage"]["output_tokens"], 4);
     }
 
@@ -356,8 +339,7 @@ mod tests {
     #[test]
     fn test_thinking_then_text_blocks() {
         let parser = ReasoningParser::new(ReasoningTags::THINK, true);
-        let mut builder =
-            EventBuilder::new("msg_2".into(), "m".into(), 3, Some(parser), Vec::new());
+        let mut builder = EventBuilder::new("msg_2".into(), "m".into(), 3, Some(parser));
         let thought = builder.feed(&token("why", None));
         assert_eq!(
             names(&thought),
@@ -377,7 +359,7 @@ mod tests {
         assert_eq!(reply[0].1["index"], 0);
         assert_eq!(reply[1].1["index"], 1);
         assert_eq!(reply[2].1["delta"]["text"], "done");
-        let end = builder.finish(Some(FinishReason::Length), None);
+        let end = builder.finish(Some(FinishReason::Length), None, None);
         assert_eq!(
             names(&end),
             ["content_block_stop", "message_delta", "message_stop"]
@@ -390,10 +372,9 @@ mod tests {
     #[test]
     fn test_finish_closes_open_thinking_block() {
         let parser = ReasoningParser::new(ReasoningTags::THINK, true);
-        let mut builder =
-            EventBuilder::new("msg_3".into(), "m".into(), 1, Some(parser), Vec::new());
+        let mut builder = EventBuilder::new("msg_3".into(), "m".into(), 1, Some(parser));
         builder.feed(&token("still thinking", None));
-        let end = builder.finish(Some(FinishReason::Length), None);
+        let end = builder.finish(Some(FinishReason::Length), None, None);
         assert_eq!(
             names(&end),
             ["content_block_stop", "message_delta", "message_stop"]
@@ -404,7 +385,7 @@ mod tests {
     /// The opening event carries the prompt's token count.
     #[test]
     fn test_message_start_reports_input_tokens() {
-        let builder = EventBuilder::new("msg_4".into(), "model-x".into(), 42, None, Vec::new());
+        let builder = EventBuilder::new("msg_4".into(), "model-x".into(), 42, None);
         let (name, payload) = builder.start();
         assert_eq!(name, "message_start");
         assert_eq!(payload["message"]["usage"]["input_tokens"], 42);

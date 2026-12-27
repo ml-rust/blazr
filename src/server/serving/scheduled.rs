@@ -16,6 +16,8 @@ pub struct BatchedGenerationResult {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub finish_reason: FinishReason,
+    /// The stop sequence that matched, when `finish_reason` is `Stop`.
+    pub stop_sequence: Option<String>,
     /// Time from submit to the first token.
     pub prompt_eval_duration_ms: u64,
     /// Every token with its logprobs, when the request asked for them.
@@ -52,6 +54,7 @@ pub async fn generate_text_routed(
                 prompt_tokens: r.prompt_tokens,
                 completion_tokens: r.completion_tokens,
                 finish_reason: r.finish_reason,
+                stop_sequence: r.stop_sequence,
                 prompt_eval_duration_ms: r.prompt_eval_duration_ms,
                 token_logprobs: r.token_logprobs,
             })
@@ -94,6 +97,7 @@ pub async fn generate_via_scheduler(
     let mut text = String::new();
     let mut completion_tokens = 0;
     let mut finish = FinishReason::Length;
+    let mut stop_sequence = None;
     let mut prompt_eval_ms = 0u64;
     let mut last_token = start;
     let mut token_logprobs = gen_config.logprobs.then(Vec::new);
@@ -111,6 +115,7 @@ pub async fn generate_via_scheduler(
                 text.push_str(&token.text);
                 completion_tokens += 1;
                 let finish_reason = token.finish_reason;
+                stop_sequence.clone_from(&token.stop_sequence);
                 if let Some(tokens) = token_logprobs.as_mut() {
                     tokens.push(token);
                 }
@@ -130,6 +135,7 @@ pub async fn generate_via_scheduler(
         prompt_tokens: prompt_len,
         completion_tokens,
         finish_reason: finish,
+        stop_sequence,
         prompt_eval_duration_ms: prompt_eval_ms,
         token_logprobs,
     })
@@ -157,6 +163,7 @@ mod tests {
             logprob: None,
             top_logprobs: None,
             finish_reason: finish,
+            stop_sequence: None,
         }
     }
 

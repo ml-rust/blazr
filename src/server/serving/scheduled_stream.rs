@@ -49,6 +49,7 @@ pub async fn stream_via_scheduler(
                 metrics.token();
                 let finished = token.finish_reason.is_some();
                 let mut item = StreamToken::text(token.text.clone(), token.finish_reason)
+                    .with_stop_sequence(token.stop_sequence.clone())
                     .with_logprobs(&token, logprobs);
                 if finished {
                     item = item.with_usage(metrics.usage());
@@ -180,6 +181,18 @@ mod tests {
         let items = stream(&mut rig, &prompt, split_stop).await?;
         assert_eq!(read(&items)?, expected);
         assert!(!rig.scheduler.has_work());
+
+        // Each path names the stop that matched, out of several.
+        let stop = text[1..3].to_string();
+        let several = GenerationConfig {
+            stop_sequences: vec!["never there".to_string(), stop.clone()],
+            ..greedy(6)
+        };
+        let items = stream(&mut rig, &prompt, several.clone()).await?;
+        let last = items.last().ok_or_else(|| anyhow!("no items"))?;
+        assert_eq!(last.stop_sequence.as_ref(), Some(&stop));
+        let alone = rig.executor.generate_text(&prompt, &several).await?;
+        assert_eq!(alone.stop_sequence, Some(stop));
         Ok(())
     }
 
@@ -304,6 +317,7 @@ mod tests {
                 logprob: None,
                 top_logprobs: None,
                 finish_reason: None,
+                stop_sequence: None,
             };
             tx.try_send(Ok(token))
                 .map_err(|_| anyhow!("token channel full"))?;

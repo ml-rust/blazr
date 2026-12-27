@@ -111,6 +111,8 @@ pub struct GeneratedToken {
     pub top_logprobs: Option<Vec<TokenLogprob>>,
     /// Set on the final token to indicate why generation ended
     pub finish_reason: Option<FinishReason>,
+    /// The stop sequence that matched, when `finish_reason` is `Stop`
+    pub stop_sequence: Option<String>,
 }
 
 /// Result of a complete (non-streaming) generation
@@ -124,6 +126,8 @@ pub struct GenerationResult {
     pub completion_tokens: usize,
     /// Why generation finished
     pub finish_reason: FinishReason,
+    /// The stop sequence that matched, when `finish_reason` is `Stop`
+    pub stop_sequence: Option<String>,
     /// Time to first token (prefill duration) in milliseconds
     pub prompt_eval_duration_ms: u64,
     /// Per-token logprobs (when logprobs enabled)

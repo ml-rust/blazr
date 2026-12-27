@@ -13,6 +13,8 @@ pub struct StopCut {
     pub text: String,
     /// `Stop` on a match, else the token's own finish reason.
     pub finish: Option<FinishReason>,
+    /// The stop sequence that matched, with a finish of `Stop`.
+    pub stop_sequence: Option<String>,
 }
 
 /// Result of pushing one piece into a [`StopMatcher`].
@@ -22,6 +24,8 @@ pub struct StopStep {
     pub emit: String,
     /// True once a stop matched. Later pushes emit nothing.
     pub stopped: bool,
+    /// The stop sequence that matched, on every step once `stopped` is set.
+    pub stop_sequence: Option<String>,
 }
 
 /// Cuts a text stream at the earliest stop sequence.
@@ -29,7 +33,8 @@ pub struct StopStep {
 pub struct StopMatcher {
     stops: Vec<String>,
     pending: String,
-    stopped: bool,
+    /// The stop sequence that matched.
+    matched: Option<String>,
 }
 
 impl StopMatcher {
@@ -38,7 +43,7 @@ impl StopMatcher {
         Self {
             stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
             pending: String::new(),
-            stopped: false,
+            matched: None,
         }
     }
 
@@ -48,21 +53,23 @@ impl StopMatcher {
     /// Without a stop, the longest suffix that is a proper prefix of a stop
     /// stays held back.
     pub fn push(&mut self, piece: &str) -> StopStep {
-        if self.stopped {
+        if self.matched.is_some() {
             return StopStep {
                 emit: String::new(),
                 stopped: true,
+                stop_sequence: self.matched.clone(),
             };
         }
         self.pending.push_str(piece);
 
-        if let Some(start) = self.earliest_stop() {
+        if let Some((start, stop)) = self.earliest_stop() {
             self.pending.truncate(start);
             let emit = std::mem::take(&mut self.pending);
-            self.stopped = true;
+            self.matched = Some(stop.clone());
             return StopStep {
                 emit,
                 stopped: true,
+                stop_sequence: Some(stop),
             };
         }
 
@@ -72,6 +79,7 @@ impl StopMatcher {
         StopStep {
             emit,
             stopped: false,
+            stop_sequence: None,
         }
     }
 
@@ -90,30 +98,35 @@ impl StopMatcher {
             return StopCut {
                 text: step.emit,
                 finish: Some(FinishReason::Stop),
+                stop_sequence: step.stop_sequence,
             };
         }
         let mut text = step.emit;
         if finish.is_some() {
             text.push_str(&self.finish());
         }
-        StopCut { text, finish }
+        StopCut {
+            text,
+            finish,
+            stop_sequence: None,
+        }
     }
 
-    /// Start index of the earliest stop in `pending`, longest stop on a tie.
-    fn earliest_stop(&self) -> Option<usize> {
-        let mut best: Option<(usize, usize)> = None;
+    /// The earliest stop in `pending` and its start index, longest stop on a tie.
+    fn earliest_stop(&self) -> Option<(usize, String)> {
+        let mut best: Option<(usize, &String)> = None;
         for stop in &self.stops {
             if let Some(pos) = self.pending.find(stop.as_str()) {
                 let better = match best {
                     None => true,
-                    Some((p, len)) => pos < p || (pos == p && stop.len() > len),
+                    Some((p, held)) => pos < p || (pos == p && stop.len() > held.len()),
                 };
                 if better {
-                    best = Some((pos, stop.len()));
+                    best = Some((pos, stop));
                 }
             }
         }
-        best.map(|(pos, _)| pos)
+        best.map(|(pos, stop)| (pos, stop.clone()))
     }
 
     /// Byte length of the longest suffix of `pending` that is a proper
@@ -256,6 +269,15 @@ mod tests {
     }
 
     #[test]
+    fn a_match_names_its_stop_sequence() {
+        let mut m = matcher(&["", "STOP", "EN", "END"]);
+        assert_eq!(m.push("a E").stop_sequence, None);
+        // The earliest stop counts, and the longest of those that start there.
+        assert_eq!(m.push("ND STOP").stop_sequence.as_deref(), Some("END"));
+        assert_eq!(m.push("more").stop_sequence.as_deref(), Some("END"));
+    }
+
+    #[test]
     fn push_after_stop_emits_nothing() {
         let mut m = matcher(&["END"]);
         assert!(m.push("END").stopped);
@@ -280,6 +302,7 @@ mod tests {
         let cut = |text: &str, finish| StopCut {
             text: text.to_string(),
             finish,
+            stop_sequence: (finish == Some(FinishReason::Stop)).then(|| "END".to_string()),
         };
         assert_eq!(m.cut_token("go EN", None), cut("go ", None));
         assert_eq!(

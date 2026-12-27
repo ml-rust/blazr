@@ -181,6 +181,7 @@ mod tests {
                         logprob: -1.0,
                     }]),
                     finish_reason: None,
+                    stop_sequence: None,
                 },
                 true,
             ),

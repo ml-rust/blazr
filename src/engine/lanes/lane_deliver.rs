@@ -27,6 +27,7 @@ pub(super) async fn deliver_token(
         logprob: sampled.logprob,
         top_logprobs: sampled.top_logprobs,
         finish_reason: cut.finish,
+        stop_sequence: cut.stop_sequence,
     };
     registry.send_token(seq_id, token).await && cut.finish.is_none()
 }

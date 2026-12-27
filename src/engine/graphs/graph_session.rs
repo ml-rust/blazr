@@ -103,6 +103,7 @@ impl Executor<CudaRuntime> {
             logprob: None,
             top_logprobs: None,
             finish_reason: Some(FinishReason::Eos),
+            stop_sequence: None,
         }
     }
 
@@ -121,6 +122,7 @@ impl Executor<CudaRuntime> {
             logprob: None,
             top_logprobs: None,
             finish_reason,
+            stop_sequence: None,
         }
     }
 

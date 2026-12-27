@@ -144,6 +144,7 @@ where
             logprob,
             top_logprobs,
             finish_reason,
+            stop_sequence: None,
         })
     }
 

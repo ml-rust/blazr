@@ -25,7 +25,9 @@ impl DecodeOutput for StopForwarder {
         // text, which is not a stop.
         let cut = self.matcher.cut_token(&token.text, token.finish_reason);
         let held = cut.text.is_empty() && !token.text.is_empty();
-        let item = StreamToken::text(cut.text, cut.finish).with_logprobs(&token, self.logprobs);
+        let item = StreamToken::text(cut.text, cut.finish)
+            .with_stop_sequence(cut.stop_sequence)
+            .with_logprobs(&token, self.logprobs);
         if cut.finish.is_some() {
             return Emit::Last(item.with_usage(self.usage()));
         }
@@ -93,6 +95,7 @@ mod tests {
             logprob: None,
             top_logprobs: None,
             finish_reason,
+            stop_sequence: None,
         })
     }
 

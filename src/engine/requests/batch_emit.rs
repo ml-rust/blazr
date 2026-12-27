@@ -76,6 +76,7 @@ where
         logprob: sampled.logprob,
         top_logprobs: sampled.top_logprobs,
         finish_reason: cut.finish,
+        stop_sequence: cut.stop_sequence,
     };
     let delivered = match scheduler.get_token_sender(seq_id) {
         Some(tx) => tx.send(Ok(token)).await.is_ok(),

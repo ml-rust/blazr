@@ -290,6 +290,7 @@ impl RequestRegistry {
         let gone = StopCut {
             text: String::new(),
             finish: None,
+            stop_sequence: None,
         };
         let Ok(mut meta) = self.meta.lock() else {
             return gone;
@@ -428,6 +429,7 @@ mod tests {
             logprob: None,
             top_logprobs: None,
             finish_reason: None,
+            stop_sequence: None,
         };
         assert!(registry.send_token(id, token.clone()).await);
         drop(handle);
@@ -446,6 +448,7 @@ mod tests {
         let cut = |text: &str, finish| StopCut {
             text: text.to_string(),
             finish,
+            stop_sequence: (finish == Some(FinishReason::Stop)).then(|| "\"#".to_string()),
         };
 
         let id = registry.next_id();
@@ -477,6 +480,7 @@ mod tests {
             logprob: None,
             top_logprobs: None,
             finish_reason: None,
+            stop_sequence: None,
         };
         assert!(!registry.send_token(42, token).await);
     }

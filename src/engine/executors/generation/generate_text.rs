@@ -153,6 +153,7 @@ where
                 prompt_tokens: prompt_token_count,
                 completion_tokens,
                 finish_reason: FinishReason::Stop,
+                stop_sequence: step.stop_sequence,
                 prompt_eval_duration_ms,
                 token_logprobs: if gen_config.logprobs {
                     Some(token_logprobs)
@@ -171,6 +172,7 @@ where
         prompt_tokens: prompt_token_count,
         completion_tokens,
         finish_reason,
+        stop_sequence: None,
         prompt_eval_duration_ms,
         token_logprobs: if gen_config.logprobs {
             Some(token_logprobs)

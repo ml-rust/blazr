@@ -167,6 +167,7 @@ impl StreamJob {
                 logprob: None,
                 top_logprobs: None,
                 finish_reason: cut.finish,
+                stop_sequence: cut.stop_sequence,
             };
             if !self.registry.send_token(self.seq_id, token).await || cut.finish.is_some() {
                 return Ok(());

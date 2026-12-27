@@ -134,7 +134,6 @@ pub async fn messages(
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         let model_name = request.model;
         let input_tokens = prompt_tokens.len();
-        let stop_sequences = gen_config.stop_sequences.clone();
         let rx_stream = spawn_media_stream(
             permit,
             placement,
@@ -146,15 +145,7 @@ pub async fn messages(
         );
 
         let parser = ReasoningParser::for_output(reasoning_format, &prompt);
-        create_message_stream(
-            id,
-            model_name,
-            input_tokens,
-            rx_stream,
-            parser,
-            stop_sequences,
-        )
-        .into_response()
+        create_message_stream(id, model_name, input_tokens, rx_stream, parser).into_response()
     } else {
         let _slot = DecodeSlot::enter();
         let _permit = permit;
@@ -170,7 +161,7 @@ pub async fn messages(
             Ok(result) => {
                 let elapsed = start.elapsed();
                 let (stop_reason, stop_sequence) =
-                    stop_fields(result.finish_reason, &gen_config.stop_sequences);
+                    stop_fields(result.finish_reason, result.stop_sequence);
 
                 record_generation_metrics(
                     &model_name,

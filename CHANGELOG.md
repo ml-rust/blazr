@@ -23,7 +23,7 @@ preview on crates.io that shares no code with it.
 - `input_audio` in a chat request is converted to 16 kHz mono, and `mp3`, `flac` and `ogg` files are read. WAV files at another rate or in stereo played at the wrong speed.
 - Tool calls in the `<function=...>` spelling keep the indentation and other spaces of text arguments.
 - Tool calls in the `<function=...>` spelling give each argument the type its tool declares, so a text argument such as `12345` stays text.
-- The Anthropic Messages route reports `stop_reason` `stop_sequence` when a stop sequence ends the reply, and names the sequence when the request gave only one.
+- The Anthropic Messages route reports `stop_reason` `stop_sequence` when a stop sequence ends the reply, and names that sequence.
 - `/v1/responses` refuses an `input_audio` part with a 400 that points to `/v1/chat/completions`. It used to answer without the audio.
 
 ## [0.9.0] - 2026-12-20

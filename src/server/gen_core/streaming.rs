@@ -18,6 +18,8 @@ pub(in crate::server) type TokenStream = Pin<Box<dyn Stream<Item = StreamToken> 
 pub struct StreamToken {
     pub text: String,
     pub finish_reason: Option<FinishReason>,
+    /// The stop sequence that matched, when `finish_reason` is `Stop`.
+    pub stop_sequence: Option<String>,
     /// If set, indicates an error occurred during generation
     pub error: Option<String>,
     /// The engine token this item carries, with its id, text and logprob.
@@ -36,11 +38,18 @@ impl StreamToken {
         Self {
             text,
             finish_reason,
+            stop_sequence: None,
             error: None,
             logprob: None,
             top_logprobs: None,
             usage: None,
         }
+    }
+
+    /// `self` with the stop sequence that matched, if one did.
+    pub fn with_stop_sequence(mut self, stop_sequence: Option<String>) -> Self {
+        self.stop_sequence = stop_sequence;
+        self
     }
 
     /// `self` with the request's token counts `usage`.
@@ -124,6 +133,7 @@ pub(crate) mod sse_test {
                 logprob: -0.5 * id as f32,
             }]),
             finish_reason: finish,
+            stop_sequence: None,
         };
         StreamToken::text(text.to_string(), finish).with_logprobs(&engine, true)
     }

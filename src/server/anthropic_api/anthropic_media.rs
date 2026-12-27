@@ -45,7 +45,8 @@ impl AnthropicImageSource {
 
 impl AnthropicContent {
     /// The content as the marker helper reads it: a `text` block as text, an
-    /// `image` block as an image.
+    /// `image` block as an image. Reasoning is no part of the text, see
+    /// [`Self::reasoning`].
     pub(in crate::server) fn media_parts(&self) -> Vec<MediaPart<'_>> {
         match self {
             AnthropicContent::Text(s) => vec![MediaPart::Text(s.as_str())],
@@ -54,9 +55,26 @@ impl AnthropicContent {
                 .map(|b| match b {
                     AnthropicContentBlock::Text { text } => MediaPart::Text(text.as_str()),
                     AnthropicContentBlock::Image { .. } => MediaPart::Image,
+                    AnthropicContentBlock::Thinking { .. }
+                    | AnthropicContentBlock::RedactedThinking {} => MediaPart::Dropped,
                 })
                 .collect(),
         }
+    }
+
+    /// The text of the `thinking` blocks, or `None` without any.
+    fn reasoning(&self) -> Option<String> {
+        let AnthropicContent::Blocks(blocks) = self else {
+            return None;
+        };
+        let thoughts: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                AnthropicContentBlock::Thinking { thinking } => Some(thinking.as_str()),
+                _ => None,
+            })
+            .collect();
+        (!thoughts.is_empty()).then(|| thoughts.join("\n"))
     }
 
     /// Where every `image` block's bytes come from, in order.
@@ -109,7 +127,9 @@ impl AnthropicRequest {
         }
         for m in &self.messages {
             let content = marked_text(&m.content.media_parts(), image_marker);
-            msgs.push(ChatMessage::new(m.role.clone(), content));
+            let mut msg = ChatMessage::new(m.role.clone(), content);
+            msg.reasoning_content = m.content.reasoning();
+            msgs.push(msg);
         }
         msgs
     }
@@ -173,6 +193,27 @@ mod tests {
         assert_eq!(msgs[0].content, "What is this?\n<marker>\nBe brief.");
         let unmarked = req.chat_messages(None);
         assert_eq!(unmarked[0].content, "[image]\nWhat is this?\nBe brief.");
+    }
+
+    /// The blocks of a reply come back as the client's next assistant turn.
+    #[test]
+    fn a_reply_with_reasoning_can_be_sent_back() {
+        use super::super::anthropic_types::response_blocks;
+        use crate::config::ReasoningFormat;
+        let text = "<think>two plus two</think>4".to_string();
+        let mut blocks =
+            serde_json::to_value(response_blocks("", text, ReasoningFormat::Deepseek)).unwrap();
+        let list = blocks.as_array_mut().unwrap();
+        list.push(serde_json::json!({"type": "redacted_thinking", "data": "x"}));
+        let req: AnthropicRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "max_tokens": 10,
+            "messages": [{"role": "assistant", "content": blocks}],
+        }))
+        .unwrap();
+        let msgs = req.chat_messages(None);
+        assert_eq!(msgs[0].content, "4");
+        assert_eq!(msgs[0].reasoning_content.as_deref(), Some("two plus two"));
     }
 
     #[test]

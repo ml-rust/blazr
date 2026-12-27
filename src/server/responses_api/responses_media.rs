@@ -1,8 +1,9 @@
 //! Image parts of a Responses API request: where an `input_image` part's
 //! bytes come from, and how the parts render with a marker per image.
 
-use super::responses_types::{ResponsesContent, ResponsesContentPart, ResponsesInput};
-use crate::server::chat_vision::{ImageSource, MediaPart};
+use super::responses_types::{InputItem, ResponsesContent, ResponsesContentPart, ResponsesInput};
+use crate::model::chat_template::ChatMessage;
+use crate::server::chat_vision::{marked_text, ImageSource, MediaPart};
 
 impl ResponsesContent {
     /// The content as the marker helper reads it: `input_text` as text,
@@ -59,9 +60,42 @@ impl ResponsesInput {
         };
         let mut sources = Vec::new();
         for item in items {
-            sources.extend(item.content.image_sources()?);
+            if let InputItem::Message { content, .. } = item {
+                sources.extend(content.image_sources()?);
+            }
         }
         Ok(sources)
+    }
+
+    /// The input as chat messages, with `image_marker` written in at each
+    /// image part. `developer` reads as `system`. A reasoning item joins the
+    /// assistant message after it, and is dropped when none follows.
+    pub(in crate::server) fn chat_messages(&self, image_marker: Option<&str>) -> Vec<ChatMessage> {
+        let items = match self {
+            ResponsesInput::Text(text) => return vec![ChatMessage::new("user", text.clone())],
+            ResponsesInput::Items(items) => items,
+        };
+        let mut msgs = Vec::with_capacity(items.len());
+        let mut reasoning: Option<String> = None;
+        for item in items {
+            match item {
+                InputItem::Reasoning { summary, .. } => {
+                    let text: Vec<&str> = summary.iter().map(|s| s.text.as_str()).collect();
+                    reasoning = Some(text.join("\n")).filter(|t| !t.is_empty());
+                }
+                InputItem::Message { role, content } => {
+                    let role = match role.as_str() {
+                        "developer" => "system",
+                        other => other,
+                    };
+                    let text = marked_text(&content.media_parts(), image_marker);
+                    let mut msg = ChatMessage::new(role, text);
+                    msg.reasoning_content = reasoning.take().filter(|_| role == "assistant");
+                    msgs.push(msg);
+                }
+            }
+        }
+        msgs
     }
 }
 
@@ -69,7 +103,35 @@ impl ResponsesInput {
 mod tests {
     use super::super::responses_types::ResponsesRequest;
     use super::*;
-    use crate::server::chat_vision::marked_text;
+
+    /// The output items of one response come back as the next one's input.
+    #[test]
+    fn a_response_can_be_sent_back_as_input() {
+        use super::super::responses_types::output_items;
+        use crate::config::ReasoningFormat;
+        let text = "<think>two plus two</think>4".to_string();
+        let output =
+            serde_json::to_value(output_items("", text, ReasoningFormat::Deepseek)).unwrap();
+        let mut input = vec![serde_json::json!({"role": "user", "content": "2+2?"})];
+        input.extend(output.as_array().unwrap().iter().cloned());
+        input.push(serde_json::json!({"role": "user", "content": "and 3+3?"}));
+        let req: ResponsesRequest =
+            serde_json::from_value(serde_json::json!({"model": "test", "input": input})).unwrap();
+        let msgs = req.input.chat_messages(None);
+        let got: Vec<(&str, &str, Option<&str>)> = msgs
+            .iter()
+            .map(|m| (&*m.role, &*m.content, m.reasoning_content.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("user", "2+2?", None),
+                ("assistant", "4", Some("two plus two")),
+                ("user", "and 3+3?", None),
+            ]
+        );
+        assert_eq!(req.input.image_sources().map(|s| s.len()), Ok(0));
+    }
 
     /// `input_image` parses in both URL forms, and the data URL keeps its
     /// full string so the decoder sees the media type.
@@ -112,18 +174,14 @@ mod tests {
             ]
         }"#;
         let req: ResponsesRequest = serde_json::from_str(json).unwrap();
-        let ResponsesInput::Items(items) = &req.input else {
-            panic!("expected items input");
-        };
         assert_eq!(
-            marked_text(&items[0].content.media_parts(), None),
+            req.input.chat_messages(None)[0].content,
             "[image]\nWhat is this?\nBe brief."
         );
-        let marked = crate::server::chat_vision::marked_text(
-            &items[0].content.media_parts(),
-            Some("<marker>"),
+        assert_eq!(
+            req.input.chat_messages(Some("<marker>"))[0].content,
+            "What is this?\n<marker>\nBe brief."
         );
-        assert_eq!(marked, "What is this?\n<marker>\nBe brief.");
         assert_eq!(req.input.image_sources().map(|s| s.len()), Ok(1));
     }
 

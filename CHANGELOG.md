@@ -19,6 +19,7 @@ preview on crates.io that shares no code with it.
 ### Fixed
 
 - A forced tool call accepts a tool whose parameters use `$ref`, as pydantic writes nested types.
+- `/v1/messages` and `/v1/responses` accept their own reasoning and text output as part of the next request.
 - `input_audio` in a chat request is converted to 16 kHz mono, and `mp3`, `flac` and `ogg` files are read. WAV files at another rate or in stereo played at the wrong speed.
 - Tool calls in the `<function=...>` spelling keep the indentation and other spaces of text arguments.
 - Tool calls in the `<function=...>` spelling give each argument the type its tool declares, so a text argument such as `12345` stays text.

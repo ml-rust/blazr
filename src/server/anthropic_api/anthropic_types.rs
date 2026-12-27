@@ -85,6 +85,12 @@ pub enum AnthropicContentBlock {
     Text { text: String },
     #[serde(rename = "image")]
     Image { source: AnthropicImageSource },
+    /// Reasoning of an earlier reply, sent back with its turn.
+    #[serde(rename = "thinking")]
+    Thinking { thinking: String },
+    /// Reasoning only its own provider can read. It carries no text.
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking {},
 }
 
 impl HasSamplingFields for AnthropicRequest {

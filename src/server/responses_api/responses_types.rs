@@ -54,13 +54,36 @@ pub enum ResponsesInput {
     Items(Vec<InputItem>),
 }
 
-/// An input item (message)
+/// An input item. The output items of an earlier response are valid ones.
 #[derive(Deserialize)]
-pub struct InputItem {
-    /// Role: "user", "assistant", "system", "developer"
-    pub role: String,
-    /// Content: string or array of content parts
-    pub content: ResponsesContent,
+#[serde(untagged)]
+pub enum InputItem {
+    Message {
+        /// Role: "user", "assistant", "system", "developer"
+        role: String,
+        /// Content: string or array of content parts
+        content: ResponsesContent,
+    },
+    /// The reasoning before an assistant message.
+    Reasoning {
+        #[allow(dead_code)]
+        r#type: ReasoningTag,
+        #[serde(default)]
+        summary: Vec<InputSummary>,
+    },
+}
+
+/// The `type` of a reasoning item.
+#[derive(Deserialize)]
+pub enum ReasoningTag {
+    #[serde(rename = "reasoning")]
+    Reasoning,
+}
+
+/// One part of a reasoning item's summary.
+#[derive(Deserialize)]
+pub struct InputSummary {
+    pub text: String,
 }
 
 /// Content: string or array of content parts
@@ -76,7 +99,8 @@ pub enum ResponsesContent {
 #[serde(tag = "type")]
 #[allow(clippy::enum_variant_names)]
 pub enum ResponsesContentPart {
-    #[serde(rename = "input_text")]
+    /// Text. An earlier response's own text is `output_text`.
+    #[serde(rename = "input_text", alias = "output_text")]
     InputText { text: String },
     #[serde(rename = "input_image")]
     InputImage {
@@ -237,7 +261,16 @@ pub struct ResponsesUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::chat_vision::marked_text;
+
+    /// The role and text of each chat message `req` holds.
+    fn chat(req: &ResponsesRequest) -> Vec<(String, String)> {
+        let msgs = req.input.chat_messages(None);
+        msgs.into_iter().map(|m| (m.role, m.content)).collect()
+    }
+
+    fn pair(role: &str, text: &str) -> (String, String) {
+        (role.to_string(), text.to_string())
+    }
 
     #[test]
     fn test_responses_input_text() {
@@ -258,14 +291,7 @@ mod tests {
             ]
         }"#;
         let req: ResponsesRequest = serde_json::from_str(json).unwrap();
-        match req.input {
-            ResponsesInput::Items(items) => {
-                assert_eq!(items.len(), 1);
-                assert_eq!(items[0].role, "user");
-                assert_eq!(marked_text(&items[0].content.media_parts(), None), "Hello");
-            }
-            _ => panic!("expected items input"),
-        }
+        assert_eq!(chat(&req), [pair("user", "Hello")]);
     }
 
     #[test]
@@ -277,15 +303,7 @@ mod tests {
             ]
         }"#;
         let req: ResponsesRequest = serde_json::from_str(json).unwrap();
-        match req.input {
-            ResponsesInput::Items(items) => {
-                assert_eq!(
-                    marked_text(&items[0].content.media_parts(), None),
-                    "Hello\nWorld"
-                );
-            }
-            _ => panic!("expected items input"),
-        }
+        assert_eq!(chat(&req), [pair("user", "Hello\nWorld")]);
     }
 
     #[test]
@@ -367,13 +385,10 @@ mod tests {
             ]
         }"#;
         let req: ResponsesRequest = serde_json::from_str(json).unwrap();
-        match req.input {
-            ResponsesInput::Items(items) => {
-                assert_eq!(items[0].role, "developer");
-                assert_eq!(items[1].role, "user");
-            }
-            _ => panic!("expected items"),
-        }
+        assert_eq!(
+            chat(&req),
+            [pair("system", "System instructions"), pair("user", "Hi")]
+        );
     }
 
     fn with_text(text: &str) -> ResponsesRequest {

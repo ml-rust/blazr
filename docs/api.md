@@ -606,11 +606,11 @@ An OpenAI Responses API request. This route does not stream.
 | `top_p`             | number           | `1.0`    | Same as the sampling field.             |
 | `stop`              | array of strings | none     | Stop sequences.                         |
 | `reasoning`         | object           | none     | Parsed and not applied.                 |
-| `text`              | object           | none     | Parsed and not applied.                 |
+| `text`              | object           | none     | `text.format` constrains the output.    |
 | `metadata`          | object           | none     | Parsed and not applied.                 |
 | `lora_adapter`      | string           | none     | Registered adapter of `model`. See [LoRA adapters](#lora-adapters). |
 
-An input item has `role` and `content`. The role `developer` maps to `system`. Content takes a string or parts of these types: `input_text`, `input_image` (with `image_url`), and `input_audio`.
+An input item has `role` and `content`. The role `developer` maps to `system`. Content takes a string or parts of these types: `input_text`, `input_image` (with `image_url`), and `input_audio`. The `output` items of an earlier response are valid input items, so a client can send them back as the conversation.
 
 ```bash
 curl http://localhost:8080/v1/responses \
@@ -658,10 +658,12 @@ An Anthropic Messages API request.
 | `top_p`          | number                         | `1.0`    | Range `0` to `1`.                                      |
 | `top_k`          | integer                        | `0`      | Top-k sampling.                                        |
 
-`content` takes a string or an array of blocks. The server reads two block types.
+`content` takes a string or an array of blocks. The server reads these block types.
 
 - `{"type": "text", "text": "..."}`
 - `{"type": "image", "source": {...}}` with a source of `{"type": "base64", "media_type": "...", "data": "..."}` or `{"type": "url", "url": "..."}`.
+- `{"type": "thinking", "thinking": "..."}` from an earlier reply. The chat template decides whether the model sees it.
+- `{"type": "redacted_thinking"}`, which is ignored.
 
 A source of any other type returns `400`.
 

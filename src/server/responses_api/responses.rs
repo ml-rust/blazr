@@ -13,13 +13,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use super::responses_types::{
-    output_items, ResponsesInput, ResponsesRequest, ResponsesResponse, ResponsesUsage,
-};
+use super::responses_types::{output_items, ResponsesRequest, ResponsesResponse, ResponsesUsage};
 use crate::model::chat_template::{encode_chat_prompt_with_markers, ChatMessage, RenderOptions};
-use crate::server::chat_vision::{
-    decode_image_sources, image_route, marked_text, ImageRoute, MediaCount,
-};
+use crate::server::chat_vision::{decode_image_sources, image_route, ImageRoute, MediaCount};
 use crate::server::generation::{
     admit_generation, chat_prompt_error_response, error_response, overloaded_response,
     record_generation_metrics, validate_generation_params,
@@ -85,23 +81,7 @@ pub async fn responses(
         msgs.push(ChatMessage::new("system", instructions.clone()));
     }
 
-    match &request.input {
-        ResponsesInput::Text(text) => {
-            msgs.push(ChatMessage::new("user", text.clone()));
-        }
-        ResponsesInput::Items(items) => {
-            for item in items {
-                // Map "developer" role to "system"
-                let role = if item.role == "developer" {
-                    "system".to_string()
-                } else {
-                    item.role.clone()
-                };
-                let content = marked_text(&item.content.media_parts(), route.image_marker());
-                msgs.push(ChatMessage::new(role, content));
-            }
-        }
-    }
+    msgs.extend(request.input.chat_messages(route.image_marker()));
 
     // One encode of the assembled prompt, under the template's own allow-list
     // plus whatever markers this route wrote in: any other control token in

@@ -565,7 +565,7 @@ Chat messages accept image and audio parts in `content`.
 | Part          | Fields                                   | Source                                                     |
 | ------------- | ---------------------------------------- | ---------------------------------------------------------- |
 | `image_url`   | `image_url.url`                          | `data:` URI, `http://` or `https://` URL, or plain base64. |
-| `input_audio` | `input_audio.data`, `input_audio.format` | Base64 audio.                                              |
+| `input_audio` | `input_audio.data`, `input_audio.format` | Base64 audio: `wav`, `mp3`, `flac`, `ogg`, or `pcm16`.     |
 
 - A value that is neither a `data:` URI nor an `http(s)` URL decodes as plain base64. The server does not read local file paths.
 - Raw base64 must decode to a PNG, JPEG, WebP, or GIF image. Any other value fails with this message:
@@ -575,6 +575,7 @@ Chat messages accept image and audio parts in `content`.
   ```
 
 - Base64 that fails to decode fails with `Invalid image_url: expected a data: URI, an http(s) URL, or base64 (<decode error>)`.
+- `pcm16` is raw 16-bit little-endian samples at 16 kHz mono. The other formats keep their own rate and channels. They need a build with the `audio` feature.
 - A `http(s)` fetch that returns a non-success status returns `400`.
 - With `HF_HUB_OFFLINE` set, an `http(s)` URL returns `400` with a message that names the URL. Send the image inline instead.
 - A model with no vision tower and no image encoder returns `400` before the server fetches or decodes any image part. The message names the model. This holds on chat, Responses and Anthropic messages.

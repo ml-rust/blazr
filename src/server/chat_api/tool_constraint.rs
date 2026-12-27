@@ -11,12 +11,17 @@ use crate::server::generation::ResponseFormat;
 ///
 /// `name` is the tool's own name. `arguments` follows the tool's parameters
 /// schema. A tool with no parameters takes the empty object.
-fn call_schema(tool: &Tool) -> Value {
-    let arguments = tool
+///
+/// `at` is the JSON pointer the returned schema sits at. The parameters
+/// schema is written as a document of its own, so its `$ref`s are moved to
+/// where it ends up.
+fn call_schema(tool: &Tool, at: &str) -> Value {
+    let mut arguments = tool
         .function
         .parameters
         .clone()
         .unwrap_or_else(|| json!({"type": "object"}));
+    move_refs(&mut arguments, &format!("{at}/properties/arguments"));
     json!({
         "type": "object",
         "properties": {
@@ -25,6 +30,33 @@ fn call_schema(tool: &Tool) -> Value {
         },
         "required": ["name", "arguments"],
     })
+}
+
+/// Point every `$ref` into this document at `root`, where the schema that
+/// held them as its own document now sits.
+fn move_refs(node: &mut Value, root: &str) {
+    match node {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match value {
+                    Value::String(target) if key == "$ref" => {
+                        // `#name` is an anchor, which names no path.
+                        if let Some(path) = target.strip_prefix('#') {
+                            if path.is_empty() || path.starts_with('/') {
+                                *target = format!("#{root}{path}");
+                            }
+                        }
+                    }
+                    // Plain data, not schemas.
+                    _ if matches!(key.as_str(), "const" | "enum" | "default" | "examples")
+                        && !value.is_object() => {}
+                    _ => move_refs(value, root),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| move_refs(item, root)),
+        _ => {}
+    }
 }
 
 /// The constraint `choice` puts on the output, or `None` when it puts none.
@@ -53,9 +85,16 @@ pub fn tool_call_constraint(
                          Declare the tool"
                     )
                 })?;
-            vec![call_schema(tool)]
+            vec![call_schema(tool, "")]
         }
-        ToolChoice::Mode(_) => tools.iter().map(call_schema).collect(),
+        ToolChoice::Mode(_) => match tools {
+            [only] => vec![call_schema(only, "")],
+            many => many
+                .iter()
+                .enumerate()
+                .map(|(i, tool)| call_schema(tool, &format!("/anyOf/{i}")))
+                .collect(),
+        },
     };
     let schema = match <[Value; 1]>::try_from(schemas) {
         Ok([only]) => only,
@@ -177,6 +216,37 @@ mod tests {
         assert!(dfa.accepts(br#"{"name":"weather","arguments":{"city":"Paris"}}"#));
         assert!(dfa.accepts(br#"{"name":"ping","arguments":{}}"#));
         assert!(!dfa.accepts(br#"{"name":"other","arguments":{}}"#));
+    }
+
+    /// The shape pydantic writes for a nested model.
+    #[test]
+    fn a_reference_in_the_parameters_still_resolves() {
+        let trip = tool(
+            "trip",
+            Some(json!({
+                "$defs": {"Stop": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                }},
+                "type": "object",
+                "properties": {"from": {"$ref": "#/$defs/Stop"}},
+                "required": ["from"],
+            })),
+        );
+        let named = ToolChoice::Named("trip".to_string());
+        let required = ToolChoice::Mode(ToolMode::Required);
+        let two = [weather(), trip.clone()];
+        for (choice, tools) in [
+            (&named, &two[..]),
+            (&required, &two[..]),
+            (&required, std::slice::from_ref(&trip)),
+        ] {
+            let dfa = dfa(&tool_call_constraint(choice, tools).unwrap().unwrap());
+            let good = br#"{"name":"trip","arguments":{"from":{"city":"Paris"}}}"#;
+            assert!(dfa.accepts(good), "{choice:?}");
+            assert!(!dfa.accepts(br#"{"name":"trip","arguments":{"from":{}}}"#));
+        }
     }
 
     #[test]

@@ -12,6 +12,10 @@ preview on crates.io that shares no code with it.
 
 ## [Unreleased]
 
+### Changed
+
+- `boostr` 0.16 is required.
+
 ## [0.9.0] - 2026-12-20
 
 ### Breaking

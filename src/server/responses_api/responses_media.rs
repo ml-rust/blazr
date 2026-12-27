@@ -7,7 +7,7 @@ use crate::server::chat_vision::{marked_text, ImageSource, MediaPart};
 
 impl ResponsesContent {
     /// The content as the marker helper reads it: `input_text` as text,
-    /// `input_image` as an image, `input_audio` dropped.
+    /// `input_image` as an image, `input_audio` dropped. The handler refuses audio first, see [`ResponsesInput::audio_refusal`].
     pub(in crate::server) fn media_parts(&self) -> Vec<MediaPart<'_>> {
         match self {
             ResponsesContent::Text(s) => vec![MediaPart::Text(s.as_str())],
@@ -48,6 +48,23 @@ impl ResponsesContent {
 }
 
 impl ResponsesInput {
+    /// The 400 message for an `input_audio` part, which this route does not
+    /// read. `None` when the input has no audio.
+    pub(in crate::server) fn audio_refusal(&self) -> Option<String> {
+        let ResponsesInput::Items(items) = self else {
+            return None;
+        };
+        let has_audio = items.iter().any(|item| {
+            matches!(item, InputItem::Message { content: ResponsesContent::Parts(parts), .. }
+                if parts.iter().any(|p| matches!(p, ResponsesContentPart::InputAudio { .. })))
+        });
+        has_audio.then(|| {
+            "/v1/responses does not read input_audio parts. Send the audio to \
+             /v1/chat/completions as an input_audio part"
+                .to_string()
+        })
+    }
+
     /// Where every `input_image` part's bytes come from, across the items in
     /// order.
     ///
@@ -196,6 +213,26 @@ mod tests {
         let req: ResponsesRequest = serde_json::from_str(json).unwrap();
         let err = req.input.image_sources().expect_err("no image_url");
         assert!(err.contains("input_image part 1"), "{err}");
+    }
+
+    /// An audio part is refused by name, never dropped.
+    #[test]
+    fn an_audio_part_is_refused() {
+        let json = r#"{
+            "model": "test",
+            "input": [
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": "What is said?"},
+                    {"type": "input_audio", "data": "AAAA"}
+                ]}
+            ]
+        }"#;
+        let req: ResponsesRequest = serde_json::from_str(json).unwrap();
+        let err = req.input.audio_refusal().expect("audio is refused");
+        assert!(err.contains("input_audio"), "{err}");
+        let text: ResponsesRequest =
+            serde_json::from_str(r#"{"model": "test", "input": "Hello"}"#).unwrap();
+        assert_eq!(text.input.audio_refusal(), None);
     }
 
     /// A plain string input names no images at all.

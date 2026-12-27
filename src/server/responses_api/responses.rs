@@ -45,6 +45,9 @@ pub async fn responses(
     // Pick the path that serves the `input_image` parts (the vision tower,
     // the model's own encoders, or a 400), then decode them. The route is
     // picked first, so a model without image support fetches nothing.
+    if let Some(message) = request.input.audio_refusal() {
+        return error_response(StatusCode::BAD_REQUEST, &message, "invalid_request_error");
+    }
     let (route, media) = {
         let sources = match request.input.image_sources() {
             Ok(sources) => sources,

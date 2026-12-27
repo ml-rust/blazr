@@ -12,25 +12,33 @@ preview on crates.io that shares no code with it.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-27
+
+### Breaking
+
+- Generation stop and result types now include an optional matched stop sequence field.
+- Requires the latest framework and tensor library releases.
+
 ### Added
 
-- `/v1/responses` streams its reply as OpenAI events with `stream`. It used to ignore the field.
-- `/v1/responses` reads `input_audio` parts, in the shape the chat route takes.
+- The responses endpoint now streams reply events when requested.
+- The responses endpoint now accepts audio input parts in the same format as chat.
 
 ### Changed
 
-- `boostr` 0.16 is required.
-- `/v1/responses` reports the status `incomplete` when the token limit cuts the reply.
+- The responses endpoint now reports an incomplete status when the token limit ends a reply.
 
 ### Fixed
 
-- A forced tool call accepts a tool whose parameters use `$ref`, as pydantic writes nested types.
-- `/v1/messages` and `/v1/responses` accept their own reasoning and text output as part of the next request.
-- `input_audio` in a chat request is converted to 16 kHz mono, and `mp3`, `flac` and `ogg` files are read. WAV files at another rate or in stereo played at the wrong speed.
-- Tool calls in the `<function=...>` spelling keep the indentation and other spaces of text arguments.
-- Tool calls in the `<function=...>` spelling give each argument the type its tool declares, so a text argument such as `12345` stays text.
-- The Anthropic Messages route reports `stop_reason` `stop_sequence` when a stop sequence ends the reply, and names that sequence.
-- `/v1/models` leaves out a directory without a `config.json` whose weights are not a text model. It listed them, and requests for them failed.
+- Forced tool calls now accept nested schema references in tool parameter definitions.
+- The messages and responses endpoints now accept earlier assistant reasoning and text outputs as input.
+- Chat audio input now resamples to 16 kHz mono and supports MP3, FLAC, and Ogg files alongside WAV.
+- XML tool calls now preserve indentation and whitespace in text arguments.
+- XML tool calls now preserve declared parameter types so numeric strings remain text.
+- The Anthropic messages endpoint now reports the stop sequence reason and matched sequence when a stop sequence ends generation.
+- The models list now omits directories without a configuration file whose weights are not text models.
+- Concurrent cold reranker loads now keep their lock and register their result if the first client disconnects.
+- Model unload requests now wait for an in-flight load of the same model before unloading it.
 - Requests for different models that arrive together now load one model at a time, respecting the loaded model limit.
 
 ## [0.9.0] - 2026-12-20

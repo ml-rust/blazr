@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use super::anthropic_stream::create_message_stream;
+use super::anthropic_stream::{create_message_stream, stop_fields};
 use super::anthropic_types::{
     response_blocks, AnthropicRequest, AnthropicResponse, AnthropicUsage, TokenCountResponse,
 };
@@ -134,6 +134,7 @@ pub async fn messages(
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         let model_name = request.model;
         let input_tokens = prompt_tokens.len();
+        let stop_sequences = gen_config.stop_sequences.clone();
         let rx_stream = spawn_media_stream(
             permit,
             placement,
@@ -145,7 +146,15 @@ pub async fn messages(
         );
 
         let parser = ReasoningParser::for_output(reasoning_format, &prompt);
-        create_message_stream(id, model_name, input_tokens, rx_stream, parser).into_response()
+        create_message_stream(
+            id,
+            model_name,
+            input_tokens,
+            rx_stream,
+            parser,
+            stop_sequences,
+        )
+        .into_response()
     } else {
         let _slot = DecodeSlot::enter();
         let _permit = permit;
@@ -160,11 +169,8 @@ pub async fn messages(
         match gen_result {
             Ok(result) => {
                 let elapsed = start.elapsed();
-                let stop_reason = match result.finish_reason {
-                    crate::engine::FinishReason::Stop => Some("end_turn".to_string()),
-                    crate::engine::FinishReason::Length => Some("max_tokens".to_string()),
-                    crate::engine::FinishReason::Eos => Some("end_turn".to_string()),
-                };
+                let (stop_reason, stop_sequence) =
+                    stop_fields(result.finish_reason, &gen_config.stop_sequences);
 
                 record_generation_metrics(
                     &model_name,
@@ -181,8 +187,8 @@ pub async fn messages(
                     role: "assistant",
                     content: response_blocks(&prompt, result.text, reasoning_format),
                     model: request.model,
-                    stop_reason,
-                    stop_sequence: None,
+                    stop_reason: Some(stop_reason.to_string()),
+                    stop_sequence,
                     usage: AnthropicUsage {
                         input_tokens: result.prompt_tokens,
                         output_tokens: result.completion_tokens,

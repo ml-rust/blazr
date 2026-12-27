@@ -394,7 +394,8 @@ pub fn check_loadable(path: &Path) -> Result<(), NotLoadable> {
     if kind != ModelKind::Llm {
         return Err(NotLoadable::WrongKind(kind));
     }
-    if let Some(config) = config_of(path) {
+    let config = config_of(path);
+    if let Some(config) = &config {
         let refused = config
             .get("model_type")
             .and_then(Value::as_str)
@@ -402,13 +403,24 @@ pub fn check_loadable(path: &Path) -> Result<(), NotLoadable> {
         if let Some(reason) = refused {
             return Err(NotLoadable::Architecture(reason));
         }
-        if let Some(reason) = unmatched_vocabulary(path, &config) {
+        if let Some(reason) = unmatched_vocabulary(path, config) {
             return Err(NotLoadable::Tokenizer(reason));
         }
     }
     let source = detect_model_source(path).map_err(|e| NotLoadable::NoWeights(e.to_string()))?;
     match source.format {
         ModelFormat::Gguf => gguf_refusal(&source.weights_path).map_or(Ok(()), Err),
+        // With no config, the load reads the architecture from the tensor names.
+        ModelFormat::SafeTensors
+            if config.is_none()
+                && source
+                    .weights_path
+                    .extension()
+                    .is_some_and(|e| e == "safetensors") =>
+        {
+            safetensors_file_is_model(&source.weights_path)
+                .map_err(|e| NotLoadable::Architecture(e.to_string()))
+        }
         ModelFormat::SafeTensors => Ok(()),
     }
 }
@@ -541,6 +553,16 @@ mod tests {
         let gguf = root.join("q.gguf");
         std::fs::write(&gguf, b"").expect("write");
         assert_eq!(check_loadable(&gguf), Ok(()));
+
+        // Weights of another kind with no config: an empty SafeTensors file.
+        let bare = root.join("bare");
+        std::fs::create_dir(&bare).expect("mkdir");
+        let empty_header = [&2u64.to_le_bytes()[..], b"{}"].concat();
+        std::fs::write(bare.join("model.safetensors"), empty_header).expect("write");
+        assert!(matches!(
+            check_loadable(&bare),
+            Err(NotLoadable::Architecture(_))
+        ));
 
         // A vocabulary of 111 with no tokenizer.json matches nothing.
         let small = root.join("small-vocab");

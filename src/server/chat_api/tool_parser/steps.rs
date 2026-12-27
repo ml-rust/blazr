@@ -83,7 +83,8 @@ impl ToolCallParser {
         let close = from + at;
         let block_end = close + TAG_CLOSE.len();
         let inner = self.held[open..close].trim();
-        let call = parse_tool_call_json(inner).or_else(|| parse_tool_call_xml(inner));
+        let call =
+            parse_tool_call_json(inner).or_else(|| parse_tool_call_xml(inner, &self.declared));
         match call.filter(|call| is_declared(&self.declared, call)) {
             Some(call) => self.emit(call, block_end, out),
             None => self.reject(block_end, out),

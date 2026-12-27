@@ -16,6 +16,11 @@ preview on crates.io that shares no code with it.
 
 - `boostr` 0.16 is required.
 
+### Fixed
+
+- Tool calls in the `<function=...>` spelling keep the indentation and other spaces of text arguments.
+- Tool calls in the `<function=...>` spelling give each argument the type its tool declares, so a text argument such as `12345` stays text.
+
 ## [0.9.0] - 2026-12-20
 
 ### Breaking

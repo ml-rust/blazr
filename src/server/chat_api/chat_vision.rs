@@ -6,7 +6,9 @@ use splintr::FxHashSet;
 
 use super::tools::ChatRequestMessage;
 use crate::engine::vision_tower::{IMAGE_MARKER_TEXT, MARKER_NAMES};
-use crate::server::multimodal::{decode_image_for, decode_image_source, image_input_unsupported};
+use crate::server::multimodal::{
+    decode_image_for, decode_image_source, image_input_unsupported, InputAudio,
+};
 
 /// Decoded media of one request, in message order.
 #[derive(Clone, Default)]
@@ -152,14 +154,27 @@ pub(in crate::server) async fn decode_request_media(
                 .map_err(|e| format!("Failed to decode image: {e}"))?;
             media.images.push(decoded.data);
         }
-        for audio_input in content.audio_inputs() {
-            let samples = crate::server::multimodal_audio::decode_audio(audio_input)
-                .map_err(|e| format!("Failed to decode audio: {e}"))?;
-            media.audio.push(samples);
-        }
+        media
+            .audio
+            .extend(decode_audio_inputs(&content.audio_inputs())?);
     }
     log_media(&media);
     Ok(media)
+}
+
+/// The samples of each of `inputs`, in order.
+///
+/// # Errors
+///
+/// The 400 message for the part that did not decode.
+pub(in crate::server) fn decode_audio_inputs(
+    inputs: &[&InputAudio],
+) -> Result<Vec<Vec<f32>>, String> {
+    let decode = crate::server::multimodal_audio::decode_audio;
+    inputs
+        .iter()
+        .map(|input| decode(input).map_err(|e| format!("Failed to decode audio: {e}")))
+        .collect()
 }
 
 /// Where one image part's bytes come from.

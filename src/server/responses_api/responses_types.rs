@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use boostr::inference::grammar::json_schema::unwrap_response_format;
 
 use crate::config::{Constraint, ReasoningFormat};
+use crate::engine::FinishReason;
+use crate::server::multimodal::InputAudio;
 use crate::server::reasoning::split_reasoning_for_format;
 
 /// OpenAI Responses API request
@@ -17,6 +19,9 @@ pub struct ResponsesRequest {
     /// Max output tokens. Unset takes the live `generation.max_tokens`.
     #[serde(default)]
     pub max_output_tokens: Option<usize>,
+    /// Send the reply as server-sent events.
+    #[serde(default)]
+    pub stream: Option<bool>,
     /// Temperature
     #[serde(default)]
     pub temperature: Option<f32>,
@@ -113,10 +118,7 @@ pub enum ResponsesContentPart {
         detail: Option<String>,
     },
     #[serde(rename = "input_audio")]
-    InputAudio {
-        #[allow(dead_code)]
-        data: Option<String>,
-    },
+    InputAudio { input_audio: InputAudio },
 }
 
 /// Reasoning configuration
@@ -183,10 +185,62 @@ pub struct ResponsesResponse {
     pub created_at: i64,
     pub model: String,
     pub output: Vec<OutputItem>,
-    pub usage: ResponsesUsage,
-    pub status: &'static str,
+    /// Null until the reply is finished.
+    pub usage: Option<ResponsesUsage>,
+    pub status: Outcome,
+    /// Why the status is `incomplete`.
+    pub incomplete_details: Option<IncompleteDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<serde_json::Value>,
+}
+
+impl ResponsesResponse {
+    /// A response of `model` that has no output yet.
+    pub(super) fn new(model: String) -> Self {
+        Self {
+            id: format!("resp_{}", uuid::Uuid::new_v4()),
+            object: "response",
+            created_at: chrono::Utc::now().timestamp(),
+            model,
+            output: Vec::new(),
+            usage: None,
+            status: Outcome::InProgress,
+            incomplete_details: None,
+            error: None,
+        }
+    }
+
+    pub(super) fn set_outcome(&mut self, outcome: Outcome) {
+        self.status = outcome;
+        self.incomplete_details = (outcome == Outcome::Incomplete).then_some(IncompleteDetails {
+            reason: "max_output_tokens",
+        });
+    }
+}
+
+/// How far a response or an output item got: its `status`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    InProgress,
+    Completed,
+    /// The token limit cut the reply.
+    Incomplete,
+    Failed,
+}
+
+impl From<FinishReason> for Outcome {
+    fn from(reason: FinishReason) -> Self {
+        match reason {
+            FinishReason::Length => Outcome::Incomplete,
+            FinishReason::Eos | FinishReason::Stop => Outcome::Completed,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct IncompleteDetails {
+    pub reason: &'static str,
 }
 
 #[derive(Serialize)]
@@ -197,15 +251,59 @@ pub enum OutputItem {
     Reasoning {
         id: String,
         summary: Vec<ReasoningSummary>,
-        status: &'static str,
+        status: Outcome,
     },
     #[serde(rename = "message")]
     Message {
         id: String,
         role: &'static str,
         content: Vec<OutputContent>,
-        status: &'static str,
+        status: Outcome,
     },
+}
+
+impl OutputItem {
+    /// A finished reasoning item with `text`, or one just opened with `None`.
+    pub(super) fn reasoning(text: Option<String>) -> Self {
+        OutputItem::Reasoning {
+            id: format!("rs_{}", uuid::Uuid::new_v4()),
+            status: match text {
+                Some(_) => Outcome::Completed,
+                None => Outcome::InProgress,
+            },
+            summary: Vec::from_iter(text.map(|text| ReasoningSummary {
+                r#type: "summary_text",
+                text,
+            })),
+        }
+    }
+
+    /// The message of a reply. `None` is a message without content yet.
+    pub(super) fn message(text: Option<String>, status: Outcome) -> Self {
+        OutputItem::Message {
+            id: format!("msg_{}", uuid::Uuid::new_v4()),
+            role: "assistant",
+            content: Vec::from_iter(text.map(|text| OutputContent {
+                r#type: "output_text",
+                text,
+                annotations: [],
+            })),
+            status,
+        }
+    }
+
+    pub(super) fn id(&self) -> &str {
+        match self {
+            OutputItem::Reasoning { id, .. } | OutputItem::Message { id, .. } => id,
+        }
+    }
+
+    pub(super) fn with_id(mut self, new: String) -> Self {
+        match &mut self {
+            OutputItem::Reasoning { id, .. } | OutputItem::Message { id, .. } => *id = new,
+        }
+        self
+    }
 }
 
 #[derive(Serialize)]
@@ -218,36 +316,24 @@ pub struct ReasoningSummary {
 pub struct OutputContent {
     pub r#type: &'static str,
     pub text: String,
+    /// Always empty. OpenAI clients expect the field.
+    pub annotations: [(); 0],
 }
 
 /// Output items for one generation: a reasoning item when the model
-/// produced one, then the message.
+/// produced one, then the message, which ends with `outcome`.
 pub(in crate::server) fn output_items(
     prompt: &str,
     text: String,
     format: ReasoningFormat,
+    outcome: Outcome,
 ) -> Vec<OutputItem> {
     let (reasoning, content) = split_reasoning_for_format(format, prompt, text);
     let mut items = Vec::with_capacity(2);
     if let Some(reasoning) = reasoning {
-        items.push(OutputItem::Reasoning {
-            id: format!("rs_{}", uuid::Uuid::new_v4()),
-            summary: vec![ReasoningSummary {
-                r#type: "summary_text",
-                text: reasoning,
-            }],
-            status: "completed",
-        });
+        items.push(OutputItem::reasoning(Some(reasoning)));
     }
-    items.push(OutputItem::Message {
-        id: format!("msg_{}", uuid::Uuid::new_v4()),
-        role: "assistant",
-        content: vec![OutputContent {
-            r#type: "output_text",
-            text: content,
-        }],
-        status: "completed",
-    });
+    items.push(OutputItem::message(Some(content), outcome));
     items
 }
 
@@ -256,6 +342,16 @@ pub struct ResponsesUsage {
     pub input_tokens: usize,
     pub output_tokens: usize,
     pub total_tokens: usize,
+}
+
+impl ResponsesUsage {
+    pub(super) fn new(input_tokens: usize, output_tokens: usize) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+            total_tokens: input_tokens + output_tokens,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -321,28 +417,11 @@ mod tests {
 
     #[test]
     fn test_responses_response_serialization() {
-        let resp = ResponsesResponse {
-            id: "resp_123".to_string(),
-            object: "response",
-            created_at: 1234567890,
-            model: "test".to_string(),
-            output: vec![OutputItem::Message {
-                id: "msg_123".to_string(),
-                role: "assistant",
-                content: vec![OutputContent {
-                    r#type: "output_text",
-                    text: "Hello!".to_string(),
-                }],
-                status: "completed",
-            }],
-            usage: ResponsesUsage {
-                input_tokens: 10,
-                output_tokens: 5,
-                total_tokens: 15,
-            },
-            status: "completed",
-            error: None,
-        };
+        let mut resp = ResponsesResponse::new("test".to_string());
+        let text = Some("Hello!".to_string());
+        resp.output = vec![OutputItem::message(text, Outcome::Completed)];
+        resp.usage = Some(ResponsesUsage::new(10, 5));
+        resp.set_outcome(Outcome::Completed);
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["object"], "response");
         assert_eq!(json["output"][0]["type"], "message");
@@ -358,6 +437,7 @@ mod tests {
             prompt,
             "why\n</think>\n\nbecause".to_string(),
             ReasoningFormat::Deepseek,
+            Outcome::Completed,
         );
         let json = serde_json::to_value(&items).unwrap();
         assert_eq!(json[0]["type"], "reasoning");
@@ -369,6 +449,7 @@ mod tests {
             prompt,
             "why\n</think>\n\nbecause".to_string(),
             ReasoningFormat::None,
+            Outcome::Completed,
         );
         let json = serde_json::to_value(&raw).unwrap();
         assert_eq!(json.as_array().map(Vec::len), Some(1));

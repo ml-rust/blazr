@@ -1,13 +1,15 @@
-//! Image parts of a Responses API request: where an `input_image` part's
-//! bytes come from, and how the parts render with a marker per image.
+//! Image and audio parts of a Responses API request: where their bytes come
+//! from, and how the parts render with a marker per image.
 
 use super::responses_types::{InputItem, ResponsesContent, ResponsesContentPart, ResponsesInput};
 use crate::model::chat_template::ChatMessage;
 use crate::server::chat_vision::{marked_text, ImageSource, MediaPart};
+use crate::server::multimodal::InputAudio;
 
 impl ResponsesContent {
     /// The content as the marker helper reads it: `input_text` as text,
-    /// `input_image` as an image, `input_audio` dropped. The handler refuses audio first, see [`ResponsesInput::audio_refusal`].
+    /// `input_image` as an image. An `input_audio` part leaves no text: its
+    /// samples go to the model beside the prompt.
     pub(in crate::server) fn media_parts(&self) -> Vec<MediaPart<'_>> {
         match self {
             ResponsesContent::Text(s) => vec![MediaPart::Text(s.as_str())],
@@ -48,21 +50,25 @@ impl ResponsesContent {
 }
 
 impl ResponsesInput {
-    /// The 400 message for an `input_audio` part, which this route does not
-    /// read. `None` when the input has no audio.
-    pub(in crate::server) fn audio_refusal(&self) -> Option<String> {
+    /// The payload of every `input_audio` part, across the items in order.
+    pub(in crate::server) fn audio_inputs(&self) -> Vec<&InputAudio> {
         let ResponsesInput::Items(items) = self else {
-            return None;
+            return Vec::new();
         };
-        let has_audio = items.iter().any(|item| {
-            matches!(item, InputItem::Message { content: ResponsesContent::Parts(parts), .. }
-                if parts.iter().any(|p| matches!(p, ResponsesContentPart::InputAudio { .. })))
+        let parts = items.iter().filter_map(|item| match item {
+            InputItem::Message {
+                content: ResponsesContent::Parts(parts),
+                ..
+            } => Some(parts),
+            _ => None,
         });
-        has_audio.then(|| {
-            "/v1/responses does not read input_audio parts. Send the audio to \
-             /v1/chat/completions as an input_audio part"
-                .to_string()
-        })
+        parts
+            .flatten()
+            .filter_map(|part| match part {
+                ResponsesContentPart::InputAudio { input_audio } => Some(input_audio),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Where every `input_image` part's bytes come from, across the items in
@@ -124,11 +130,16 @@ mod tests {
     /// The output items of one response come back as the next one's input.
     #[test]
     fn a_response_can_be_sent_back_as_input() {
-        use super::super::responses_types::output_items;
+        use super::super::responses_types::{output_items, Outcome};
         use crate::config::ReasoningFormat;
         let text = "<think>two plus two</think>4".to_string();
-        let output =
-            serde_json::to_value(output_items("", text, ReasoningFormat::Deepseek)).unwrap();
+        let output = serde_json::to_value(output_items(
+            "",
+            text,
+            ReasoningFormat::Deepseek,
+            Outcome::Completed,
+        ))
+        .unwrap();
         let mut input = vec![serde_json::json!({"role": "user", "content": "2+2?"})];
         input.extend(output.as_array().unwrap().iter().cloned());
         input.push(serde_json::json!({"role": "user", "content": "and 3+3?"}));
@@ -215,24 +226,27 @@ mod tests {
         assert!(err.contains("input_image part 1"), "{err}");
     }
 
-    /// An audio part is refused by name, never dropped.
+    /// An audio part has the shape the chat route takes, and leaves the text alone.
     #[test]
-    fn an_audio_part_is_refused() {
-        let json = r#"{
+    fn an_audio_part_is_read() {
+        let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
             "model": "test",
             "input": [
+                {"role": "user", "content": "Hi"},
                 {"role": "user", "content": [
-                    {"type": "input_text", "text": "What is said?"},
-                    {"type": "input_audio", "data": "AAAA"}
+                    {"type": "input_text", "text": "What does it say?"},
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
                 ]}
             ]
-        }"#;
-        let req: ResponsesRequest = serde_json::from_str(json).unwrap();
-        let err = req.input.audio_refusal().expect("audio is refused");
-        assert!(err.contains("input_audio"), "{err}");
-        let text: ResponsesRequest =
-            serde_json::from_str(r#"{"model": "test", "input": "Hello"}"#).unwrap();
-        assert_eq!(text.input.audio_refusal(), None);
+        }))
+        .unwrap();
+        let audio = req.input.audio_inputs();
+        assert_eq!(audio.len(), 1);
+        assert_eq!((&*audio[0].data, &*audio[0].format), ("AAAA", "wav"));
+        assert_eq!(
+            req.input.chat_messages(None)[1].content,
+            "What does it say?"
+        );
     }
 
     /// A plain string input names no images at all.

@@ -594,7 +594,7 @@ Each image marker must appear once per image when a vision tower handles the req
 
 `POST /v1/responses`
 
-An OpenAI Responses API request. This route does not stream.
+An OpenAI Responses API request.
 
 | Field               | Type             | Default  | Meaning                                 |
 | ------------------- | ---------------- | -------- | --------------------------------------- |
@@ -602,6 +602,7 @@ An OpenAI Responses API request. This route does not stream.
 | `input`             | string or array  | required | User text, or an array of input items.  |
 | `instructions`      | string           | none     | System message placed before the input. |
 | `max_output_tokens` | integer          | `2048`   | Maximum tokens to generate.             |
+| `stream`            | boolean          | `false`  | Send the reply as server-sent events.   |
 | `temperature`       | number           | `1.0`    | Same as the sampling field.             |
 | `top_p`             | number           | `1.0`    | Same as the sampling field.             |
 | `stop`              | array of strings | none     | Stop sequences.                         |
@@ -610,7 +611,7 @@ An OpenAI Responses API request. This route does not stream.
 | `metadata`          | object           | none     | Parsed and not applied.                 |
 | `lora_adapter`      | string           | none     | Registered adapter of `model`. See [LoRA adapters](#lora-adapters). |
 
-An input item has `role` and `content`. The role `developer` maps to `system`. Content takes a string or parts of these types: `input_text`, `input_image` (with `image_url`), and `input_audio`. The `output` items of an earlier response are valid input items, so a client can send them back as the conversation.
+An input item has `role` and `content`. The role `developer` maps to `system`. Content takes a string or parts of these types: `input_text`, `input_image` (with `image_url`), and `input_audio` (with the `input_audio` object of a chat part). See [Image and audio input](#image-and-audio-input). The `output` items of an earlier response are valid input items, so a client can send them back as the conversation.
 
 ```bash
 curl http://localhost:8080/v1/responses \
@@ -629,14 +630,24 @@ curl http://localhost:8080/v1/responses \
       "type": "message",
       "id": "msg_1a2b3c4d-0000-4000-8000-000000000004",
       "role": "assistant",
-      "content": [{ "type": "output_text", "text": "2" }],
+      "content": [{ "type": "output_text", "text": "2", "annotations": [] }],
       "status": "completed"
     }
   ],
   "usage": { "input_tokens": 12, "output_tokens": 4, "total_tokens": 16 },
-  "status": "completed"
+  "status": "completed",
+  "incomplete_details": null
 }
 ```
+
+When the token limit cuts the reply, `status` is `incomplete` and `incomplete_details.reason` is `max_output_tokens`.
+
+With `stream` set, each event has its `type` as the event name, and a `sequence_number`:
+
+- `response.created` and `response.in_progress` open the stream.
+- `response.output_item.added` and `response.output_item.done` enclose each output item. A model that reasons sends a `reasoning` item before the `message`.
+- `response.output_text.delta` carries the text of the message, and `response.reasoning_summary_text.delta` the reasoning.
+- `response.completed`, `response.incomplete` or `response.failed` ends the stream. It carries the whole response with its `usage`. No `[DONE]` line follows.
 
 When the model produces reasoning, `output` holds a `reasoning` item before the `message` item. Its `summary` holds one `summary_text` entry.
 

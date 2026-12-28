@@ -274,26 +274,90 @@ impl GenerationConfig {
     }
 }
 
-/// Accepts both integer (`42`) and quoted string (`"42"`) token ID keys in YAML/JSON.
+/// Accepts both integer (`42`) and quoted string (`"42"`) token ID keys in YAML/JSON,
+/// rejecting duplicate token IDs (such as `42` and `"42"` or `"042"`).
 fn deserialize_logit_bias<'de, D>(deserializer: D) -> Result<HashMap<u32, f32>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    #[derive(Deserialize, PartialEq, Eq, Hash)]
+    #[derive(Deserialize)]
     #[serde(untagged)]
     enum TokenIdKey {
         Int(u32),
         Str(String),
     }
 
-    let raw = HashMap::<TokenIdKey, f32>::deserialize(deserializer)?;
-    let mut out = HashMap::with_capacity(raw.len());
-    for (k, v) in raw {
-        let id = match k {
-            TokenIdKey::Int(id) => id,
-            TokenIdKey::Str(s) => s.parse::<u32>().map_err(serde::de::Error::custom)?,
-        };
-        out.insert(id, v);
+    struct LogitBiasVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for LogitBiasVisitor {
+        type Value = HashMap<u32, f32>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of integer or numeric string token IDs to bias values")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
+            while let Some((key, value)) = map.next_entry::<TokenIdKey, f32>()? {
+                let id = match key {
+                    TokenIdKey::Int(id) => id,
+                    TokenIdKey::Str(s) => s.parse::<u32>().map_err(serde::de::Error::custom)?,
+                };
+                if out.insert(id, value).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate logit_bias token ID {id}"
+                    )));
+                }
+            }
+            Ok(out)
+        }
     }
-    Ok(out)
+
+    deserializer.deserialize_map(LogitBiasVisitor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logit_bias_accepts_distinct_int_and_quoted_keys() {
+        let yaml = "logit_bias:\n  7: 1.5\n  \"42\": -2.0\n";
+        let cfg: GenerationConfig = serde_saphyr::from_str(yaml).unwrap();
+        assert_eq!(cfg.logit_bias.get(&7), Some(&1.5));
+        assert_eq!(cfg.logit_bias.get(&42), Some(&-2.0));
+        assert_eq!(cfg.logit_bias.len(), 2);
+
+        let json = r#"{"logit_bias":{"42":-2.0,"7":1.5}}"#;
+        let cfg: GenerationConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.logit_bias.get(&7), Some(&1.5));
+        assert_eq!(cfg.logit_bias.get(&42), Some(&-2.0));
+    }
+
+    #[test]
+    fn logit_bias_rejects_duplicate_token_ids() {
+        let int_and_str = "logit_bias:\n  42: 1.0\n  \"42\": 2.0\n";
+        let err = serde_saphyr::from_str::<GenerationConfig>(int_and_str).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate logit_bias token ID 42"),
+            "unexpected error: {err}"
+        );
+
+        let leading_zero = "logit_bias:\n  \"42\": 1.0\n  \"042\": 2.0\n";
+        let err = serde_saphyr::from_str::<GenerationConfig>(leading_zero).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate logit_bias token ID 42"),
+            "unexpected error: {err}"
+        );
+
+        let json_leading_zero = r#"{"logit_bias":{"42":1.0,"042":2.0}}"#;
+        let err = serde_json::from_str::<GenerationConfig>(json_leading_zero).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate logit_bias token ID 42"),
+            "unexpected error: {err}"
+        );
+    }
 }

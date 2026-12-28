@@ -19,6 +19,14 @@ preview on crates.io that shares no code with it.
 - Requires the next major tensor library and distributed runtime releases, plus the updated framework and audio crates.
 - Distributed clusters must upgrade together because the wire protocol version changed.
 
+### Changed
+
+- Updated YAML parsing, metrics, Prometheus exporter, and interactive line-editor dependencies.
+
+### Fixed
+
+- Token bias configuration now accepts quoted numeric keys and rejects duplicate token IDs.
+
 ## [0.10.0] - 2026-12-27
 
 ### Breaking

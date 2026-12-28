@@ -1,6 +1,6 @@
 [package]
 name = "blazr"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Farhan Syah"]
@@ -105,12 +105,12 @@ required-features = ["cli", "server"]
 
 [dependencies]
 # ML framework (model architectures, quant kernels, tensors via numr)
-boostr = { version = "0.16.1" }
+boostr = { version = "0.17" }
 # Sample-level audio: codecs, resampling, WAV encoding, TTS engines.
-voxr = { version = "0.15", optional = true }
+voxr = { version = "0.16", optional = true }
 # Narration: `speak` and `transcribe`, the take loop, the speech check and
 # every line, file and exit code they hold.
-voxr-narrate = { version = "0.15", optional = true }
+voxr-narrate = { version = "0.16", optional = true }
 
 # Tokenization
 splintr = { version = "0.22.3", features = [
@@ -188,7 +188,7 @@ sha2 = { version = "0.11", default-features = false }
 hf-hub = { version = "1.0", default-features = false, features = ["blocking"], optional = true }
 
 # Distributed runtime (swarm mode)
-nexar = { version = "0.2", optional = true }
+nexar = { version = "0.3", optional = true }
 
 # Async streaming
 futures = "0.3"

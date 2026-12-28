@@ -12,6 +12,13 @@ preview on crates.io that shares no code with it.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-28
+
+### Breaking
+
+- Requires the next major tensor library and distributed runtime releases, plus the updated framework and audio crates.
+- Distributed clusters must upgrade together because the wire protocol version changed.
+
 ## [0.10.0] - 2026-12-27
 
 ### Breaking

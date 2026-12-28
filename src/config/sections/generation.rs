@@ -63,7 +63,7 @@ pub struct GenerationConfig {
 
     /// Per-token logit bias: token_id → additive bias applied before sampling.
     /// Positive values increase likelihood, negative decrease.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_logit_bias")]
     pub logit_bias: HashMap<u32, f32>,
 
     /// Whether to return log probabilities for each generated token.
@@ -272,4 +272,28 @@ impl GenerationConfig {
     pub fn has_penalties(&self) -> bool {
         self.repeat_penalty != 1.0 || self.frequency_penalty != 0.0 || self.presence_penalty != 0.0
     }
+}
+
+/// Accepts both integer (`42`) and quoted string (`"42"`) token ID keys in YAML/JSON.
+fn deserialize_logit_bias<'de, D>(deserializer: D) -> Result<HashMap<u32, f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize, PartialEq, Eq, Hash)]
+    #[serde(untagged)]
+    enum TokenIdKey {
+        Int(u32),
+        Str(String),
+    }
+
+    let raw = HashMap::<TokenIdKey, f32>::deserialize(deserializer)?;
+    let mut out = HashMap::with_capacity(raw.len());
+    for (k, v) in raw {
+        let id = match k {
+            TokenIdKey::Int(id) => id,
+            TokenIdKey::Str(s) => s.parse::<u32>().map_err(serde::de::Error::custom)?,
+        };
+        out.insert(id, v);
+    }
+    Ok(out)
 }

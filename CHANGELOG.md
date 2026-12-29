@@ -12,7 +12,7 @@ preview on crates.io that shares no code with it.
 
 ## [Unreleased]
 
-## [0.11.0] - 2026-12-28
+## [0.11.0] - 2026-12-29
 
 ### Breaking
 

@@ -16,11 +16,11 @@ preview on crates.io that shares no code with it.
 
 ### Breaking
 
-- Requires the next major tensor library and distributed runtime releases, plus the updated framework and audio crates.
 - Distributed clusters must upgrade together because the wire protocol version changed.
 
 ### Changed
 
+- Requires the next major tensor library and distributed runtime releases, plus the updated framework and audio crates.
 - Updated YAML parsing, metrics, Prometheus exporter, and interactive line-editor dependencies.
 
 ### Fixed

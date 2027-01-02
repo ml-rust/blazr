@@ -12,6 +12,10 @@ preview on crates.io that shares no code with it.
 
 ## [Unreleased]
 
+### Fixed
+
+- `blazr run` and `blazr generate` check a SafeTensors model against the free memory of the CUDA device instead of a fixed 10 GB.
+
 ## [0.11.0] - 2026-12-29
 
 ### Breaking

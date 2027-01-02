@@ -344,9 +344,10 @@ where
 
 #[cfg(feature = "cuda")]
 fn get_available_vram<R: Runtime>(device: &R::Device) -> Option<u64> {
-    if R::name() == "CUDA" {
+    use boostr::{CudaDevice, CudaRuntime};
+
+    if R::name() == CudaRuntime::name() {
         use boostr::runtime::Device;
-        use boostr::CudaDevice;
 
         let device_id = device.id();
         let cuda_device = CudaDevice::new(device_id);
@@ -385,4 +386,21 @@ fn layer_prefix(names: &[String]) -> &'static str {
         .into_iter()
         .find(|prefix| names.iter().any(|name| name.starts_with(prefix)))
         .unwrap_or("model.layers.")
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use boostr::{CudaDevice, CudaRuntime};
+
+    #[test]
+    fn the_budget_comes_from_the_cuda_device() {
+        if !boostr::runtime::cuda::is_cuda_available() {
+            return;
+        }
+        let device = CudaDevice::new(0);
+        let total = device.total_memory().expect("total memory");
+        let free = get_available_vram::<CudaRuntime>(&device).expect("free memory");
+        assert!(free > 0 && free <= total, "{free} of {total}");
+    }
 }
